@@ -60,6 +60,13 @@ _USERINFO = re.compile(r"(\b[a-z][a-z0-9+.\-]{0,20}://)[^/\s?#@\"'<>]{1,500}@", 
 _TEMPLATE = re.compile(r"\{[^{}]*\}")
 
 
+def printable(value: Any) -> Any:
+    """Show control characters as \\x1b, so that text from the target cannot drive a terminal or break a line."""
+    if not isinstance(value, str):
+        return value
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda m: m.group().encode("unicode_escape").decode(), value)
+
+
 class Redactor:
     def __init__(self) -> None:
         self._known: set[str] = set()
@@ -167,8 +174,9 @@ class Redactor:
     def flow_result(self, result: Mapping[str, Any]) -> Dict[str, Any]:
         """One http-flow step result, safe to print and store."""
         r = dict(result)
-        for key in ("url", "error", "body"):
-            r[key] = self.text(r.get(key))
+        for key in ("url", "error"):
+            r[key] = printable(self.text(r.get(key)))
+        r["body"] = self.text(r.get("body"))
         r["headers"] = self.headers(r.get("headers"))
         r["response_headers"] = self.headers(r.get("response_headers"))
         if r.get("extracted_var") is not None:

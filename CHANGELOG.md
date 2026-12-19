@@ -12,7 +12,8 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 - **Changed:** a flow with a missing step, a misspelled setting or a wrong type is refused. `--lint` reports the same errors.
 - **Changed:** a flow in `--flows-file` wins over one with the same name in a sibling `flows/` folder.
 - **Security:** recognized secrets are hidden in all output and files. Reports and logs made by earlier versions may contain tokens and cookies.
-- **Security:** response text can no longer add script to the HTML report.
+- **Security:** response text can no longer add script to the HTML report, or links, images and HTML to the Markdown files. Pages saved by `--save-body` open without running script or loading anything.
+- **Security:** secret headers are not passed on when a redirect goes to another host or port.
 - **Security:** the UI helper serves its own page at `http://127.0.0.1:8787/` and refuses requests from other pages. Opening `ui/index.html` as a file no longer works.
 - Fixed: `http-fuzz` counts a timeout as an error, so `--fail-on` no longer passes a target that never answers.
 - Fixed: `--mode auth-pressure` no longer raises the severity of a login that throttles correctly.

@@ -28,7 +28,7 @@ from .logging_utils import (
 )
 from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
-from .redact import Redactor, is_secret_name, redact_flow_results
+from .redact import Redactor, is_secret_name, printable, redact_flow_results
 from .reporting import write_report_md
 from .safety import BlockedTarget, TargetGuard, host_of, resolve_env
 from .signals import finalize_signals, login_is_unthrottled
@@ -901,7 +901,7 @@ def run_http_fuzz(
         # From here on only redacted values are printed or written. Payloads stay: they are the evidence.
         for r in results:
             r.effective_url = redactor.text(r.effective_url)
-            r.error = redactor.text(r.error)
+            r.error = printable(redactor.text(r.error))
         target.url = redactor.text(target.url)
         blocked = Counter(r.blocked_redirect for r in results if r.blocked_redirect)
         for host, n in blocked.most_common():
@@ -960,6 +960,13 @@ def run_http_fuzz(
 # -----------------------------
 # Flow logs (jsonl/summary/signals/reports)
 # -----------------------------
+# Put in front of a saved page: it can be looked at, but runs no script and loads nothing.
+_NO_SCRIPT = (
+    '<meta http-equiv="Content-Security-Policy" '
+    """content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">\n"""
+)
+
+
 def write_flow_logs(
     output_prefix: str,
     results: List[Dict[str, Any]],
@@ -1150,7 +1157,7 @@ def write_flow_logs(
 
                 lower = body_text.lower()
                 if "<html" in lower or "<!doctype html" in lower:
-                    html_capture.write_text(body_text, encoding="utf-8")
+                    html_capture.write_text(_NO_SCRIPT + body_text, encoding="utf-8")
                     written.append(html_capture)
             except Exception:
                 pass

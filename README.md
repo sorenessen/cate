@@ -548,7 +548,8 @@ This lets you chain flows like:
 CATE only contacts the hosts you name before the run: the target, the hosts in the flow, and any
 `--allow-host`. A run against local targets may also reach other local hosts. Redirects and captured
 values cannot add a host. A redirect to any other host is not followed: `http-fuzz` records the
-redirect response, and `http-flow` fails the step.
+redirect response, and `http-flow` fails the step. When an allowed redirect goes to another host or
+port, secret headers such as `Authorization` and `X-Api-Key` are left out.
 
 ---
 

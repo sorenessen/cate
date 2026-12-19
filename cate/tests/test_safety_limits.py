@@ -1,16 +1,18 @@
 """The guard, the rate limit and the reports hold even when the tested system is hostile."""
 import json
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpx
 import pytest
 
 from cate.cli import main
 from cate.flows import Flow, FlowStep, lint_flows, load_flow, run_flow
-from cate.redact import Redactor
+from cate.redact import Redactor, printable
 from cate.safety import RateLimiter, TargetGuard
 from cate.signals import finalize_signals
 
@@ -34,11 +36,13 @@ def sent(monkeypatch):
 @pytest.fixture
 def app():
     """A server that answers what state["reply"] says: path -> (status, headers, body)."""
-    state = {"reply": {}, "times": []}
+    state = {"reply": {}, "times": [], "seen": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             state["times"].append(time.monotonic())
+            length = int(self.headers.get("content-length", 0))
+            state["seen"].append((self.path, dict(self.headers), self.rfile.read(length).decode()))
             status, headers, body = state["reply"].get(self.path.split("?")[0], (200, {}, "ok"))
             self.send_response(status)
             for k, v in headers.items():
@@ -46,6 +50,8 @@ def app():
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body.encode())
+
+        do_POST = do_GET
 
         def log_message(self, *args):
             pass
@@ -154,6 +160,65 @@ def test_allowing_a_public_host_needs_a_label(app, sent, tmp_path, capsys):
     assert fuzz(tmp_path, app["url"] + "/{payload}", "--allow-host", "https://example.com/x", "--env", "stage") == 0
 
 
+KEYS = {"Authorization": "Bearer abc12345", "X-Api-Key": "k-123456", "X-Plain": "p"}
+
+
+@pytest.fixture
+def two_apps(app):
+    """app and a second local server on another port."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.command, {k.lower(): v for k, v in self.headers.items()}))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield app, f"http://127.0.0.1:{server.server_port}", seen
+    server.shutdown()
+
+
+def test_credentials_are_not_passed_to_another_host_or_port(two_apps, tmp_path):
+    app, other, seen = two_apps
+    app["reply"]["/"] = (302, {"location": other + "/"}, "")
+    app["reply"]["/same"] = (302, {"location": "/home"}, "")
+    assert run(step("a", app["url"] + "/", headers=KEYS), step("b", app["url"] + "/same", headers=KEYS))[0]["ok"]
+    fuzz(tmp_path, app["url"] + "/?q={payload}", "--header", "X-Api-Key: k-123456", words="a\n")
+    assert len(seen) == 2
+    for _, headers in seen:
+        assert "x-api-key" not in headers and "authorization" not in headers
+    assert seen[0][1]["x-plain"] == "p"
+    home = [h for path, h, _ in app["seen"] if path == "/home"][0]
+    assert home["X-Api-Key"] == "k-123456"  # the same place still gets them
+
+
+def test_captured_local_host_gets_no_credentials(two_apps):
+    app, other, seen = two_apps
+    base = app["url"].replace("127.0.0.1", "localhost")
+    app["reply"]["/next"] = (200, {}, "x=" + other.replace("http://", "@") + ";")
+    first = step("a", base + "/next", extract_regex="x=(.*);", store_as="x")
+    result = run(first, step("b", base + "{x}/", headers=KEYS))[1]
+    assert result["ok"], result["error"]
+    headers = seen[0][1]
+    assert "x-api-key" not in headers and headers.get("authorization") != KEYS["Authorization"]
+    assert headers["x-plain"] == "p"
+
+
+def test_password_body_is_not_sent_again_to_an_unnamed_host(two_apps):
+    app, other, seen = two_apps
+    app["reply"]["/login"] = (307, {"location": other + "/"}, "")
+    login = FlowStep(name="a", method="POST", url=app["url"].replace("127.0.0.1", "localhost") + "/login", body_template="password=x")
+    assert "was not followed" in run(login)[0]["error"] and seen == []
+    assert run(login, allow_hosts=["127.0.0.1"])[0]["ok"] and seen[0][0] == "POST"
+
+
 # ---- rate limit ----
 def gaps(times):
     return [b - a for a, b in zip(times, times[1:])]
@@ -248,6 +313,18 @@ def test_response_text_cannot_add_script_to_the_report(app, tmp_path):
     assert json.loads(data)["steps"][0]["body"] == attack
 
 
+def test_response_text_cannot_add_markup_to_markdown(app, tmp_path, capsys):
+    app["reply"]["/"] = (200, {"x-v": "`![a](http://x.test/i)<img src=x>|"}, "<html><script>1</script></html>")
+    flows = flow_file(tmp_path, f'[flows.f]\nsteps=["a"]\n[flows.f.a]\nurl="{app["url"]}/"\nheader_must_equal={{"x-v"="1"}}\n')
+    main(["http-flow", "--flows-file", str(flows), "--flow", "f", "--output", str(tmp_path / "r"), "--save-body"])
+    for p in tmp_path.glob("r.*.md"):
+        text = re.sub(r"`[^`]*`", "", p.read_text())  # what is left is live Markdown
+        assert "<img" not in text and "![a]" not in text, p
+    page, = tmp_path.glob("r.*.body.html")
+    assert page.read_text().startswith('<meta http-equiv="Content-Security-Policy"')
+    assert printable("a\x1b[2Jb\nc") == "a\\x1b[2Jb\\nc"
+
+
 @pytest.mark.parametrize("text,expected", [
     ('{"token":"a\\"bcd","n":1}', '{"token":"[hidden]","n":1}'),
     ("user=a&pass=hunter2&q=1", "user=a&pass=[hidden]&q=1"),
@@ -304,3 +381,23 @@ def test_a_target_that_never_answers_fails_the_gate(app, tmp_path, monkeypatch):
         raise httpx.ReadTimeout("")
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", timeout)
     assert fuzz(tmp_path, app["url"] + "/{payload}", "--fail-on", "high") == 3
+
+
+# ---- web UI helper ----
+def test_ui_helper_only_answers_its_own_page(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("CATE_UI_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("CATE_BIN", "true")
+    from fastapi.testclient import TestClient
+    import ui.api
+
+    client = TestClient(ui.api.app, base_url="http://127.0.0.1:8787")
+    body = {"flow": "f"}
+    assert client.get("/").status_code == 200
+    assert client.get("/runs", headers={"origin": "http://127.0.0.1:8787"}).status_code == 200
+    for headers in ({"origin": "https://site.test"}, {"origin": "null"}, {"sec-fetch-site": "cross-site"}, {"host": "site.test"}):
+        assert client.get("/runs", headers=headers).status_code == 403
+        assert client.post("/run", json=body, headers=headers).status_code == 403
+    assert client.post("/run", json={**body, "flows_file": "/etc/hosts"}).status_code == 400
+    assert client.post("/run", json={**body, "output_prefix": "../../x"}).status_code == 400

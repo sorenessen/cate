@@ -100,9 +100,11 @@ class TargetGuard:
         if host and "{" not in host and "}" not in host:
             self.hosts.add(_canonical(host))
 
+    def is_named(self, url: httpx.URL) -> bool:
+        return _canonical(url.host) in self.hosts
+
     def allows(self, url: httpx.URL) -> bool:
-        host = _canonical(url.host)
-        return bool(host) and (host in self.hosts or (self.local_only and is_local_host(host)))
+        return self.is_named(url) or (self.local_only and is_local_host(_canonical(url.host)))
 
 
 class RateLimiter:

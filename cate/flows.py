@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 import httpx
 import tomllib
 
-from .http_client import GuardedClient, send_request
+from .http_client import GuardedClient, send_request, without_secrets
 from .safety import RateLimiter, TargetGuard
 from urllib.parse import quote_plus
 from tomllib import TOMLDecodeError
@@ -563,6 +563,13 @@ def guard_for_flow(flow: Flow, initial_vars: Optional[Dict[str, Any]], allow_hos
     return TargetGuard([_apply_template_functions(s.url, dict(initial_vars or {})) for s in flow.steps], allow_hosts)
 
 
+def _host_is_named(guard: TargetGuard, url: str) -> bool:
+    try:
+        return guard.is_named(httpx.URL(url))
+    except httpx.InvalidURL:
+        return False  # it cannot be sent either
+
+
 async def _run_flow_async(
     flow: Flow,
     timeout: float = 10.0,
@@ -662,6 +669,10 @@ async def _run_flow_async(
                     key: interpolate(value) or value
                     for key, value in step.headers.items()
                 }
+
+            # A response chose this host, so it does not get the operator's credentials.
+            if headers and not _host_is_named(guard, url):
+                headers = without_secrets(headers)
 
             headers_dict: Dict[str, str] = {}
 

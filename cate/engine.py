@@ -74,6 +74,8 @@ async def run_job(config: JobConfig) -> List[Result]:
 
 
                     await limiter.wait()
+                    if stop_flag["stop"]:  # decided while this request was waiting
+                        continue
 
                     async with sem:
                         url = config.target.url

@@ -6,6 +6,8 @@ import html
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .logging_utils import md_code
+
 
 def _normalize_output_prefix(output_prefix: str) -> Path:
     out = Path(output_prefix)
@@ -185,7 +187,7 @@ def _build_executive_summary(
                 if step is not None:
                     key_findings.append(f"Top failure at step `{step}`: expected `{exp}`, got `{got}`.")
                 if err:
-                    key_findings.append(f"Failure message: `{err}`.")
+                    key_findings.append(f"Failure message: {md_code(err)}.")
                 if got is not None and str(got) == "302":
                     key_findings.append(
                         "Unexpected redirect status observed, which may indicate an auth gateway or routing behavior mismatch."
@@ -335,14 +337,14 @@ def render_report_md(
         if status is not None:
             lines.append(f"- Got: **{status}**")
         if error:
-            lines.append(f"- Error: `{error}`")
+            lines.append(f"- Error: {md_code(error)}")
         lines.append("")
 
     if kind == "http-fuzz" and isinstance(tt, str) and tt:
         lines.append("## Primary finding")
         lines.append("")
         lines.append("### Top trigger")
-        lines.append(f"- Payload: `{tt}`")
+        lines.append(f"- Payload: {md_code(tt)}")
         lines.append("")
 
     counts = (signals or {}).get("counts") if isinstance(signals, dict) else {}
