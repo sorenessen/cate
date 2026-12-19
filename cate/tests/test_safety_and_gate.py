@@ -17,7 +17,7 @@ def test_local_targets(url):
 
 @pytest.mark.parametrize("url", [
     "https://example.com/login", "http://8.8.8.8/", "http://localhost.example.com/", "http://127.0.0.1@example.com/",
-    "http://{payload}/", "http://{host}.test/", "http://134744072/", "", "not a url", "http://[bad/",
+    "http://{payload}/", "http://{host}.test/", "http://134744072/", "", "not a url", "http://[bad/", "http://[::ffff:8.8.8.8]/",
 ])
 def test_everything_else_is_not_local(url):
     assert not is_local_target(url)

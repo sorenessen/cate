@@ -143,7 +143,8 @@ python -m cate.cli http-fuzz \
 
 ### Rate limiting and error controls
 
-`--max-rps` sets a global requests-per-second limit.
+`--max-rps` sets a global requests-per-second limit. Requests are spaced evenly, and redirects and
+retries count too. It must be above 0.
 
 `--stop-on-error-rate` stops the run if recent errors exceed a threshold.
 
@@ -152,8 +153,13 @@ python -m cate.cli http-fuzz \
 ## Interactive Reports (HTML)
 
 CATE generates a **self-contained, offline HTML report** for every run.
-This report is the primary human-facing artifact and is safe to share with
-teammates, stakeholders, or clients.
+This report is the primary human-facing artifact.
+
+Before anything is printed or written, CATE hides the secrets it recognizes: sensitive headers,
+cookie values, `--var` and `--header` values in the recorded command, values with a name such as
+`token` or `password`, and those same values wherever they appear again. It cannot recognize every
+secret. Fuzz payloads and the response text of failed steps are kept as evidence, so check a report
+before you share it. `--vars-dump` prints captured values on screen unchanged.
 
 The HTML report includes:
 
@@ -191,6 +197,8 @@ max_rps = 0.5
 stop_on_error_rate = 0.5
 env = "dev"
 ```
+
+A flag you type on the command line wins over the same setting in the profile.
 
 Run the profile:
 
@@ -396,6 +404,11 @@ python -m cate.cli http-flow \
   --output logs/dev-flow-safe-flowsfile
 ```
 
+A flow in the file you name always wins over a flow with the same name in a `flows/` folder beside it.
+
+Check flows without sending anything with `--lint`. It reports missing steps, misspelled settings and
+wrong types. A flow with any of these errors is refused instead of being run in part.
+
 This is useful when you:
 
 - Keep separate flow definitions for local vs CI.
@@ -528,8 +541,14 @@ This lets you chain flows like:
 | `--fail-on high` | `http-fuzz`: exit with code 3 at or above this severity, to gate a release |
 | `--mode auth-pressure` | Reports a login that refuses 20 or more attempts without ever slowing the caller |
 | `--i-understand-prod` | Required to run on prod |
-| `--max-rps` | Requests-per-second governor |
+| `--allow-host HOST` | Also allow requests to this host, for example one the target redirects to |
+| `--max-rps` | Requests-per-second governor, including redirects and retries |
 | `--stop-on-error-rate` | Auto-shutdown on high error rate |
+
+CATE only contacts the hosts you name before the run: the target, the hosts in the flow, and any
+`--allow-host`. A run against local targets may also reach other local hosts. Redirects and captured
+values cannot add a host. A redirect to any other host is not followed: `http-fuzz` records the
+redirect response, and `http-flow` fails the step.
 
 ---
 

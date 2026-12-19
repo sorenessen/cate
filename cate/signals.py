@@ -226,12 +226,13 @@ def finalize_signals(signals: Dict[str, Any]) -> Dict[str, Any]:
                 sev = new_sev
 
     elif mode == "auth-pressure":
-        # Auth-pressure is allowed to be more sensitive.
+        # Auth-pressure is more sensitive, but only once something is wrong. A login that refuses
+        # and then throttles the caller is healthy, and those answers are not evidence against it.
         bump_markers = (
             "rate", "429", "lockout", "unauthorized", "forbidden",
             "captcha", "waf", "csrf", "token", "auth",
         )
-        if any(m in notes_lc for m in bump_markers):
+        if hard_fail and any(m in notes_lc for m in bump_markers):
             new_sev = bump(sev, +1)
             if new_sev != sev:
                 notes_list.append("mode=auth-pressure: severity bumped")

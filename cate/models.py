@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from datetime import datetime
 
 
@@ -30,6 +30,7 @@ class JobConfig:
     stop_on_error_rate: float = 0.5    # abort if recent error fraction exceeds this
     error_window: int = 50             # how many recent requests to consider
     urlencode_payload: bool = False
+    allow_hosts: Tuple[str, ...] = ()  # extra hosts the operator allows, for example for redirects
 
 
 @dataclass
@@ -41,3 +42,4 @@ class Result:
     error: Optional[str]
     timestamp: datetime
     effective_url: Optional[str] = None
+    blocked_redirect: Optional[str] = None  # host of a redirect that CATE did not follow

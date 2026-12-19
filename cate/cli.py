@@ -3,19 +3,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import re
 import sys
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import httpx
 
 from cate import __version__
 from .contracts import ContractError, validate_signals, validate_summary
 from .engine import run_job
-from .flows import FlowNotFound, _apply_template_functions, load_flow, load_flows, run_flow
+from .flows import FlowNotFound, _apply_template_functions, guard_for_flow, lint_flows, load_flow, load_flows, run_flow
 from .logging_utils import (
     render_flow_summary_md,
     write_evidence_manifest,
@@ -25,8 +28,9 @@ from .logging_utils import (
 )
 from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
+from .redact import Redactor, is_secret_name, redact_flow_results
 from .reporting import write_report_md
-from .safety import resolve_env
+from .safety import BlockedTarget, TargetGuard, host_of, resolve_env
 from .signals import finalize_signals, login_is_unthrottled
 
 # -----------------------------
@@ -162,7 +166,12 @@ def bundle_from_manifest(manifest_path: Path, bundle_path: Optional[Path] = None
 # -----------------------------
 # Exit snapshot
 # -----------------------------
-def capture_exit_snapshot(url: str, output_prefix: str, status: str) -> str:
+def _browser_rules(url: str, guard: TargetGuard) -> str:
+    hosts = sorted(guard.hosts | {host_of(url)})
+    return ", ".join(["MAP * ~NOTFOUND", *(f"EXCLUDE {h}" for h in hosts)])
+
+
+def capture_exit_snapshot(url: str, output_prefix: str, status: str, guard: TargetGuard) -> str:
     """
     Best-effort browser screenshot using Playwright (if available).
 
@@ -173,7 +182,12 @@ def capture_exit_snapshot(url: str, output_prefix: str, status: str) -> str:
     Requires:
       pip install playwright
       playwright install chromium
+
+    The browser can only reach this run's hosts, so a page cannot send it anywhere else. Content
+    from other hosts, such as fonts and images on a CDN, is missing from the picture.
     """
+    if not guard.allows(httpx.URL(url)):
+        raise RuntimeError(str(BlockedTarget(host_of(url))))
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except Exception as e:
@@ -186,7 +200,7 @@ def capture_exit_snapshot(url: str, output_prefix: str, status: str) -> str:
     out_png.parent.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, args=[f"--host-resolver-rules={_browser_rules(url, guard)}"])
         page = browser.new_page()
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(url, wait_until="networkidle", timeout=30_000)
@@ -240,6 +254,18 @@ def parse_vars(var_list: Optional[List[str]]) -> Dict[str, str]:
     return vars_map
 
 
+def parse_hosts(host_list: Optional[List[str]]) -> List[str]:
+    """Accept --allow-host as a host name or a full URL."""
+    hosts = []
+    for raw in host_list or []:
+        host = host_of(raw if "://" in raw else f"//{raw}")
+        if not host or "{" in host or "*" in host:
+            print(f"[CATE] --allow-host needs one exact host name, got {raw!r}.")
+            raise SystemExit(1)
+        hosts.append(f"[{host}]" if ":" in host else host)
+    return hosts
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cate",
@@ -269,20 +295,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target URL. Use {payload} as a placeholder in the query or path.",
     )
-    http_parser.add_argument("--method", default="GET", help="HTTP method (GET, POST, etc.). Default: GET")
+    http_parser.add_argument("--method", default=None, help="HTTP method (GET, POST, etc.). Default: GET")
     http_parser.add_argument(
         "--wordlist",
         required=False,
         default=None,
         help="Path to wordlist file (one payload per line).",
     )
-    http_parser.add_argument("--concurrency", type=int, default=10, help="Number of concurrent requests. Default: 10")
-    http_parser.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout in seconds. Default: 10")
+    http_parser.add_argument("--concurrency", type=int, default=None, help="Number of concurrent requests. Default: 10")
+    http_parser.add_argument("--timeout", type=float, default=None, help="Per-request timeout in seconds. Default: 10")
     http_parser.add_argument("--output", type=str, default=None, help="Optional JSONL output path for results.")
     http_parser.add_argument(
         "--placeholder",
         type=str,
-        default="{payload}",
+        default=None,
         help="Placeholder string in URL or body. Default: {payload}",
     )
     http_parser.add_argument(
@@ -299,6 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     http_parser.add_argument(
         "--urlencode-payload",
         action="store_true",
+        default=None,
         help="URL-encode payload when substituting into the URL placeholder (recommended for query/path fuzzing).",
     )
     http_parser.add_argument(
@@ -318,17 +345,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Safety controls
-    http_parser.add_argument("--max-rps", type=float, default=5.0, help="Maximum requests per second (global). Default: 5.0")
+    http_parser.add_argument("--max-rps", type=float, default=None, help="Maximum requests per second (global). Default: 5.0")
     http_parser.add_argument(
         "--stop-on-error-rate",
         type=float,
-        default=0.5,
+        default=None,
         help="Stop if recent error fraction exceeds this (0–1). Default: 0.5",
     )
     http_parser.add_argument(
         "--error-window",
         type=int,
-        default=50,
+        default=None,
         help="Number of most-recent requests used to compute error rate. Default: 50",
     )
     http_parser.add_argument("--env", type=str, default=None, choices=["dev", "stage", "prod"], help="Environment label. Default: dev for local targets; anything else is treated as prod.")
@@ -336,6 +363,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--i-understand-prod",
         action="store_true",
         help="Required when --env prod is used, to acknowledge live-target testing.",
+    )
+    http_parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help="Also allow requests to this host, for example one the target redirects to. Can be used multiple times. "
+        "Other hosts are never contacted.",
     )
     http_parser.add_argument("--fail-on", default=None, choices=["low", "medium", "high"], help="Exit with code 3 if the verdict is at or above this severity. Use it to gate a release.")
     http_parser.add_argument("--dry-run", action="store_true", help="Show what would be executed, but do not send any HTTP requests.")
@@ -364,6 +399,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--i-understand-prod",
         action="store_true",
         help="Required when --env prod is used, to acknowledge live-target testing.",
+    )
+    http_flow_parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help="Also allow requests to this host, for example one the target redirects to. Can be used multiple times. "
+        "Other hosts are never contacted.",
     )
     http_flow_parser.add_argument("--dry-run", action="store_true", help="Show the flow steps without sending any HTTP requests.")
     http_flow_parser.add_argument(
@@ -585,6 +628,7 @@ def write_run_summaries(
     config: JobConfig,
     env: Optional[str] = None,
     mode: Optional[str] = None,
+    command: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Given the main JSONL output path, write:
@@ -680,7 +724,7 @@ def write_run_summaries(
                 output_prefix=str(output_path),
                 kind="http-fuzz",
                 env=env,
-                command=" ".join(sys.argv),
+                command=command,
                 version=__version__,
                 extra={
                     "mode": summary.get("mode", "default"),
@@ -703,6 +747,22 @@ def write_run_summaries(
 # -----------------------------
 # Profiles → effective config
 # -----------------------------
+FUZZ_DEFAULTS: Dict[str, Any] = {
+    "url": None,
+    "method": "GET",
+    "wordlist": None,
+    "body_template": None,
+    "placeholder": "{payload}",
+    "concurrency": 10,
+    "timeout": 10.0,
+    "max_rps": 5.0,
+    "stop_on_error_rate": 0.5,
+    "env": None,
+    "urlencode_payload": False,
+    "error_window": 50,
+}
+
+
 def build_effective_config(args) -> Dict[str, Any]:
     """
     Combine profile (if any) + CLI flags into a single config dict.
@@ -720,68 +780,33 @@ def build_effective_config(args) -> Dict[str, Any]:
             print(f"[CATE] {e}")
             raise SystemExit(1)
 
-    if profile_data:
-        url = profile_data.get("url")
-        method = profile_data.get("method", args.method)
-        wordlist = profile_data.get("wordlist", args.wordlist)
-        body_template = profile_data.get("body_template", args.body_template)
-        placeholder = profile_data.get("placeholder", args.placeholder)
-        concurrency = profile_data.get("concurrency", args.concurrency)
-        timeout = profile_data.get("timeout", args.timeout)
-        max_rps = profile_data.get("max_rps", args.max_rps)
-        stop_on_error_rate = profile_data.get("stop_on_error_rate", args.stop_on_error_rate)
-        env = profile_data.get("env", args.env)
-        urlencode_payload = profile_data.get("urlencode_payload", args.urlencode_payload)
-        error_window = profile_data.get("error_window", args.error_window)
+    profile_data = profile_data or {}
+    # A flag the operator typed wins, then the profile, then the default.
+    cfg: Dict[str, Any] = {}
+    for key, default in FUZZ_DEFAULTS.items():
+        typed = getattr(args, key)
+        cfg[key] = typed if typed is not None else profile_data.get(key, default)
 
-        profile_headers = profile_data.get("headers", {})
-        if not isinstance(profile_headers, dict):
-            profile_headers = {}
-        headers = {**profile_headers, **headers_from_cli}
+    profile_headers = profile_data.get("headers", {})
+    if not isinstance(profile_headers, dict):
+        profile_headers = {}
+    cfg["headers"] = {**{str(k): str(v) for k, v in profile_headers.items()}, **headers_from_cli}
 
-        if not url:
-            print("[CATE] Profile is missing 'url'.")
+    for key in ("url", "wordlist"):
+        if not cfg[key]:
+            where = f"the profile '{args.profile}' does not set it" if args.profile else "no --profile is specified"
+            print(f"[CATE] --{key} is required because {where}.")
             raise SystemExit(1)
-        if not wordlist:
-            print("[CATE] Profile is missing 'wordlist' and none supplied via CLI.")
-            raise SystemExit(1)
-    else:
-        if not args.url:
-            print("[CATE] --url is required if no --profile is specified.")
-            raise SystemExit(1)
-        if not args.wordlist:
-            print("[CATE] --wordlist is required if no --profile is specified.")
-            raise SystemExit(1)
+    return cfg
 
-        url = args.url
-        method = args.method
-        wordlist = args.wordlist
-        body_template = args.body_template
-        placeholder = args.placeholder
-        concurrency = args.concurrency
-        timeout = args.timeout
-        max_rps = args.max_rps
-        stop_on_error_rate = args.stop_on_error_rate
-        env = args.env
-        headers = headers_from_cli
-        urlencode_payload = args.urlencode_payload
-        error_window = args.error_window
 
-    return {
-        "url": url,
-        "method": method,
-        "wordlist": wordlist,
-        "body_template": body_template,
-        "placeholder": placeholder,
-        "concurrency": concurrency,
-        "timeout": timeout,
-        "max_rps": max_rps,
-        "stop_on_error_rate": stop_on_error_rate,
-        "env": env,
-        "headers": headers,
-        "urlencode_payload": urlencode_payload,
-        "error_window": error_window,
-    }
+def limit_problem(max_rps: Any, concurrency: Any = 1) -> Optional[str]:
+    """Why these limits cannot be used, or None."""
+    if isinstance(max_rps, bool) or not isinstance(max_rps, (int, float)) or not math.isfinite(max_rps) or max_rps <= 0:
+        return f"--max-rps must be a number above 0, got {max_rps}."
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        return f"--concurrency must be a whole number of 1 or more, got {concurrency}."
+    return None
 
 
 # -----------------------------
@@ -807,24 +832,35 @@ def run_http_fuzz(
     mode: str,
     bundle: bool,
     fail_on: Optional[str] = None,
+    allow_hosts: Sequence[str] = (),
 ) -> int:
+    problem = limit_problem(max_rps, concurrency)
+    if problem:
+        print(_color(f"[CATE] {problem}", _FG_RED))
+        return 1
+
+    redactor = Redactor()
+    redactor.learn_headers(headers)
+    shown_headers = redactor.headers(headers)
+
     # Safety: refuse production, and anything that is not clearly local, unless told otherwise
-    env, refusal = resolve_env([url], env, i_understand_prod)
+    targets = [url.replace(placeholder, "{payload}"), *(f"http://{h}/" for h in allow_hosts)]
+    env, refusal = resolve_env(targets, env, i_understand_prod)
     if refusal and not dry_run:
-        print(_color(f"[CATE] {refusal} Aborting.", _FG_RED))
+        print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
         return 1
 
     # DRY RUN
     if dry_run:
         print(_color("[CATE] DRY RUN — no HTTP requests will be sent.", _FG_MAGENTA))
         print(_color(f"[CATE] Environment: {env}", _FG_CYAN))
-        print(_color(f"[CATE] Target: {method.upper()} {url}", _FG_CYAN))
+        print(_color(f"[CATE] Target: {method.upper()} {redactor.text(url)}", _FG_CYAN))
         print(_color(f"[CATE] Wordlist: {wordlist}", _FG_CYAN))
         print(_color(f"[CATE] Concurrency={concurrency}, max_rps={max_rps}, stop_on_error_rate={stop_on_error_rate}", _FG_CYAN))
         if headers:
-            print(_color(f"[CATE] Headers: {headers}", _FG_CYAN))
+            print(_color(f"[CATE] Headers: {shown_headers}", _FG_CYAN))
         if body_template:
-            print(_color(f"[CATE] Body template: {body_template}", _FG_CYAN))
+            print(_color(f"[CATE] Body template: {redactor.text(body_template)}", _FG_CYAN))
         print(_color(f"[CATE] Placeholder: {placeholder}", _FG_CYAN))
         print(_color(f"[CATE] Mode: {mode}", _FG_CYAN))
         return 0
@@ -840,9 +876,9 @@ def run_http_fuzz(
     print(_color(f"[CATE] Mode: {mode}", _FG_CYAN))
 
     if body_template:
-        print(_color(f"[CATE] Using body template: {body_template!r}", _FG_CYAN))
+        print(_color(f"[CATE] Using body template: {redactor.text(body_template)!r}", _FG_CYAN))
     if headers:
-        print(_color(f"[CATE] Using headers: {headers!r}", _FG_CYAN))
+        print(_color(f"[CATE] Using headers: {shown_headers!r}", _FG_CYAN))
 
     target = Target(url=url, method=method, headers=headers or None)
     config = JobConfig(
@@ -857,10 +893,21 @@ def run_http_fuzz(
         stop_on_error_rate=stop_on_error_rate,
         urlencode_payload=urlencode_payload,
         error_window=error_window,
+        allow_hosts=tuple(allow_hosts),
     )
 
     async def _run() -> int:
         results = await run_job(config)
+        # From here on only redacted values are printed or written. Payloads stay: they are the evidence.
+        for r in results:
+            r.effective_url = redactor.text(r.effective_url)
+            r.error = redactor.text(r.error)
+        target.url = redactor.text(target.url)
+        blocked = Counter(r.blocked_redirect for r in results if r.blocked_redirect)
+        for host, n in blocked.most_common():
+            print(_color(
+                f"[CATE] {n} redirect(s) to {host} were not followed: that host is not part of this run. "
+                f"If you are authorized to test it, add --allow-host {host}.", _FG_YELLOW))
 
         signals: Optional[Dict[str, Any]] = None
         output_path: Optional[Path] = None
@@ -877,7 +924,7 @@ def run_http_fuzz(
 
         if output_path is not None:
             print(_color(f"[CATE] Results written to {output_path}", _FG_GREEN))
-            signals = write_run_summaries(output_path, results, config, env=env, mode=mode)
+            signals = write_run_summaries(output_path, results, config, env=env, mode=mode, command=redactor.command(sys.argv))
 
             # Bundle: after manifest exists (manifest is written by write_run_summaries)
             if bundle:
@@ -908,38 +955,6 @@ def run_http_fuzz(
         return 0
 
     return asyncio.run(_run())
-
-
-# -----------------------------
-# Flow lint
-# -----------------------------
-def lint_flows(flows_path: Optional[Path]) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    warnings: List[str] = []
-    errors: List[str] = []
-
-    try:
-        flows = load_flows(flows_path)
-    except FileNotFoundError:
-        raise
-    except Exception as exc:
-        raise ValueError(f"[CATE] Failed to parse flows file: {exc}") from exc
-
-    if not flows:
-        warnings.append("No flows found.")
-
-    for name, flow in flows.items():
-        if not getattr(flow, "steps", None):
-            errors.append(f"Flow '{name}' has no steps.")
-            continue
-        for idx, step in enumerate(flow.steps, 1):
-            if not getattr(step, "name", None):
-                errors.append(f"Flow '{name}' step {idx} is missing a name.")
-            if not getattr(step, "method", None):
-                errors.append(f"Flow '{name}' step {idx} is missing method.")
-            if not getattr(step, "url", None):
-                errors.append(f"Flow '{name}' step {idx} is missing url.")
-
-    return flows, warnings, errors
 
 
 # -----------------------------
@@ -1173,6 +1188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mode=args.mode,
             bundle=bool(getattr(args, "bundle", False)),
             fail_on=args.fail_on,
+            allow_hosts=parse_hosts(args.allow_host),
         )
 
     # http-flow
@@ -1186,11 +1202,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if getattr(args, "lint", False):
             try:
                 _flows, warnings, errors = lint_flows(flows_path)
-            except FileNotFoundError as e:
+            except (FileNotFoundError, ValueError) as e:
                 print(_color(f"[CATE] {e}", _FG_RED))
-                return 1
-            except ValueError as e:
-                print(_color(str(e), _FG_RED))
                 return 1
 
             for w in warnings:
@@ -1228,29 +1241,40 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         try:
             flow = load_flow(args.flow, path=flows_path)
-        except FileNotFoundError as e:
-            print(_color(f"[CATE] {e}", _FG_RED))
-            return 1
-        except FlowNotFound as e:
+        except (FileNotFoundError, FlowNotFound, ValueError) as e:
             print(_color(f"[CATE] {e}", _FG_RED))
             return 1
 
-        print(_color(f"[CATE] Loaded flow '{flow.name}'", _FG_CYAN))
+        problem = limit_problem(args.max_rps)
+        if problem:
+            print(_color(f"[CATE] {problem}", _FG_RED))
+            return 1
+
+        print(_color(f"[CATE] Loaded flow '{flow.name}' from {flow.origin}", _FG_CYAN))
+        for w in flow.warnings:
+            print(_color(f"[CATE] {w}", _FG_YELLOW))
         if flow.description:
             print(_color(f"[CATE] Description: {flow.description}", _FG_CYAN))
+
+        initial_vars: Dict[str, Any] = parse_vars(args.var)
+        redactor = Redactor()
+        redactor.learn_vars(initial_vars)
+        for step in flow.steps:
+            for template in (step.url, step.body_template):
+                redactor.learn_use(template, initial_vars)
+            for name, value in (step.headers or {}).items():
+                redactor.learn_use(value, initial_vars, name)
 
         print(_color("[CATE] Steps:", _FG_CYAN))
         for idx, step in enumerate(flow.steps, 1):
             print(
-                f"  {idx}. {step.name} -> {step.method} {step.url} "
+                f"  {idx}. {step.name} -> {step.method} {redactor.text(step.url)} "
                 f"(capture_cookies={step.capture_cookies}, expect_status={step.expect_status})"
             )
 
-        initial_vars: Dict[str, Any] = {}
-        if getattr(args, "var", None):
-            initial_vars = parse_vars(args.var)
-            if initial_vars:
-                print(_color(f"[CATE] Seeded flow vars: {initial_vars}", _FG_CYAN))
+        if initial_vars:
+            shown_vars = {k: redactor.named(k, v) for k, v in initial_vars.items()}
+            print(_color(f"[CATE] Seeded flow vars: {shown_vars}", _FG_CYAN))
 
         # DRY RUN: show interpolated requests
         if args.dry_run:
@@ -1268,18 +1292,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 headers_preview = {k: _apply_template_functions(v, vars_map) for k, v in (step.headers or {}).items()}
 
                 print(f"  Step {idx}: {step.name}")
-                print(f"    {step.method} {url_preview}")
+                print(f"    {step.method} {redactor.text(url_preview)}")
                 if body_preview is not None:
-                    print(f"    Body: {body_preview}")
+                    print(f"    Body: {redactor.text(body_preview)}")
                 if headers_preview:
-                    print(f"    Headers: {headers_preview}")
+                    print(f"    Headers: {redactor.headers(headers_preview)}")
             return 0
 
         # Safety: refuse production, and anything that is not clearly local, unless told otherwise
+        allow_hosts = parse_hosts(args.allow_host)
         step_urls = [_apply_template_functions(step.url, dict(initial_vars)) for step in flow.steps]
+        step_urls += [f"http://{h}/" for h in allow_hosts]
         args.env, refusal = resolve_env(step_urls, args.env, args.i_understand_prod)
         if refusal:
-            print(_color(f"[CATE] {refusal} Aborting.", _FG_RED))
+            print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
             return 1
 
         print(
@@ -1300,7 +1326,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             ignore_step_stop_flags=ignore_step_stop_flags,
             initial_vars=initial_vars,
             mode=args.mode,
+            allow_hosts=allow_hosts,
         )
+        raw_results = results
+        # From here on only redacted values are printed or written, except for --vars-dump.
+        results = redact_flow_results(results, redactor, [
+            s.store_as for s in flow.steps
+            if s.store_as and (s.extract_cookie or (s.extract_header and is_secret_name(s.extract_header)))
+        ])
 
         print("\n[CATE] Flow results:")
         failures = 0
@@ -1317,7 +1350,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.vars_dump:
             vars_map: Dict[str, Any] = {}
-            for r in results:
+            for r in raw_results:
                 vn = r.get("extracted_var")
                 vv = r.get("extracted_value")
                 if vn is not None and vv is not None:
@@ -1354,18 +1387,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             exit_status = "fail" if failures else "pass"
 
             exit_url = None
-            if results:
+            if raw_results:
                 if failures:
-                    for rr in results:
+                    for rr in raw_results:
                         if not rr.get("ok"):
                             exit_url = rr.get("url")
                             break
                 if exit_url is None:
-                    exit_url = results[-1].get("url")
+                    exit_url = raw_results[-1].get("url")
 
             if exit_url:
                 try:
-                    png_path = capture_exit_snapshot(exit_url, args.output, exit_status)
+                    png_path = capture_exit_snapshot(
+                        exit_url, args.output, exit_status, guard_for_flow(flow, initial_vars, allow_hosts))
                     print(_color(f"[CATE] Exit snapshot written to {png_path}", _FG_GREEN))
                 except Exception as exc:
                     print(_color(f"[CATE] Exit snapshot failed: {exc}", _FG_YELLOW))
@@ -1379,7 +1413,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     output_prefix=args.output,
                     kind="http-flow",
                     env=args.env,
-                    command=" ".join(sys.argv),
+                    command=redactor.command(sys.argv),
                     version=__version__,
                     extra={
                         "flow": flow.name,

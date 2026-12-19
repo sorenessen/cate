@@ -98,6 +98,14 @@ def _escape(s: Any) -> str:
     return html.escape("" if s is None else str(s), quote=True)
 
 
+def _json_for_html(data: Any) -> str:
+    """JSON that cannot close its <script> tag, whatever text the tested system returned."""
+    text = json.dumps(data, ensure_ascii=False)
+    for char in "<>&\u2028\u2029":
+        text = text.replace(char, f"\\u{ord(char):04x}")
+    return text
+
+
 def _first_nonempty(*vals: Any) -> Optional[Any]:
     for v in vals:
         if v is None:
@@ -632,13 +640,13 @@ def render_report_html(
     <div class="list" id="list"></div>
 
     <div class="footer muted">
-      Tip: click a row to expand. This file is self-contained and safe to share.
+      Tip: click a row to expand. This file is self-contained. Secrets CATE recognizes are hidden. Payloads and response text are included, so check them before sharing.
     </div>
   </div>
 </div>
 
 <script id="cate-data" type="application/json">
-{json.dumps(embedded, ensure_ascii=False)}
+{_json_for_html(embedded)}
 </script>
 
 <script>
