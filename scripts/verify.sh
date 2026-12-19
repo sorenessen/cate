@@ -54,6 +54,7 @@ fi
   --flow demo-template-funcs \
   --output "${OUT_PREFIX}" \
   --mode recon \
+  --env stage \
   "${SNAPSHOT_ARGS[@]}"
 
 # Required artifacts (snapshot optional)

@@ -229,6 +229,9 @@ def _build_executive_summary(
         else:
             headline = f"Attention recommended. Fuzz run recorded {errors_i} error(s) across {total_i} payload(s)."
             confidence = "medium"
+            if "no_login_throttling_seen" in notes:
+                headline = f"Attention recommended. The login answered all {total_i} attempts and never slowed the caller down."
+                rec_actions.append("Limit repeated failed logins per client (answer 429 with Retry-After), then rerun this test.")
 
         if latency_avg is not None:
             key_findings.append(f"Average request latency: `{_fmt_num(latency_avg)} ms`.")
@@ -655,6 +658,8 @@ def render_report_html(
     if (typeof r.ok === "boolean") return !r.ok;
     if (r.error) return true;
     const sc = r.status_code;
+    // http-fuzz rows: a refusal (401, 403, 429) is an answer, not a failed request.
+    if (r.payload != null) return Number(sc) >= 500;
     if (typeof sc === "number") return sc >= 400;
     if (typeof sc === "string") {{
       const n = parseInt(sc, 10);
@@ -664,9 +669,9 @@ def render_report_html(
   }}
 
   function rowText(r) {{
-    const step = (r.step || r.name || r.id || "");
+    const step = (r.step || r.name || r.id || r.payload || "");
     const method = (r.method || "");
-    const url = (r.url || "");
+    const url = (r.url || r.effective_url || "");
     const err = (r.error || "");
     const sc = (r.status_code == null ? "" : String(r.status_code));
     return (step + " " + method + " " + url + " " + err + " " + sc).toLowerCase();
@@ -692,15 +697,15 @@ def render_report_html(
       if (q && !rowText(r).includes(q)) continue;
 
       shown += 1;
-      const step = (r.step || r.name || r.id || "step");
+      const step = (r.step || r.name || r.id || r.payload || "step");
       const method = (r.method || "");
-      const url = (r.url || "");
+      const url = (r.url || r.effective_url || "");
       const sc = (r.status_code == null ? "—" : String(r.status_code));
       const ms = (typeof r.elapsed_ms === "number" ? r.elapsed_ms.toFixed(1) : (r.elapsed_ms || "—"));
-      const bytes = (r.bytes == null ? "—" : String(r.bytes));
+      const bytes = (r.bytes ?? r.content_length ?? "—");
       const err = (r.error || "");
 
-      const title = step + " — " + method + " " + url;
+      const title = step + " — " + (method ? method + " " : "") + url;
       const meta = "status=" + sc + " • " + ms + " ms • " + bytes + " bytes" + (err ? " • error" : "");
       const cls = fail ? "row-bad" : "row-good";
 

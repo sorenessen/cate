@@ -22,6 +22,19 @@ def _safe_int(x: Any) -> Optional[int]:
         return None
 
 
+# Fewer wrong passwords than this is not enough to say a login has no limit.
+MIN_LOGIN_ATTEMPTS = 20
+
+
+def login_is_unthrottled(summary: Dict[str, Any]) -> bool:
+    """auth-pressure only: many attempts were refused one by one and nothing ever slowed them down."""
+    if summary.get("mode") != "auth-pressure":
+        return False
+    counts = summary.get("status_counts") or {}
+    denied = counts.get("401", 0) + counts.get("403", 0)
+    return denied >= MIN_LOGIN_ATTEMPTS and not (counts.get("429") or counts.get("423"))
+
+
 def compute_signals_from_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     """
     Compute lightweight "signals" from either:
@@ -105,7 +118,13 @@ def compute_signals_from_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
 
     ok = (error_count == 0) and (not has_5xx) and (error_rate == 0.0)
 
+    unthrottled = login_is_unthrottled(summary)
+    if unthrottled:
+        ok = False
+
     notes: List[str] = []
+    if unthrottled:
+        notes.append("no_login_throttling_seen")
     if has_429:
         notes.append("rate_limited_429_seen")
     if has_401 or has_403:
@@ -118,7 +137,7 @@ def compute_signals_from_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     # Simple severity (you can evolve this later)
     severity = "none"
     if not ok:
-        if has_5xx or error_rate >= 0.5:
+        if has_5xx or error_rate >= 0.5 or unthrottled:
             severity = "high"
         elif has_429 or has_401 or has_403:
             severity = "medium"

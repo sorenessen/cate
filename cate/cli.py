@@ -26,7 +26,8 @@ from .logging_utils import (
 from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
 from .reporting import write_report_md
-from .signals import finalize_signals
+from .safety import resolve_env
+from .signals import finalize_signals, login_is_unthrottled
 
 # -----------------------------
 # Simple ANSI color helpers
@@ -330,12 +331,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=50,
         help="Number of most-recent requests used to compute error rate. Default: 50",
     )
-    http_parser.add_argument("--env", type=str, default="dev", choices=["dev", "stage", "prod"], help="Environment label (dev, stage, prod). Default: dev")
+    http_parser.add_argument("--env", type=str, default=None, choices=["dev", "stage", "prod"], help="Environment label. Default: dev for local targets; anything else is treated as prod.")
     http_parser.add_argument(
         "--i-understand-prod",
         action="store_true",
         help="Required when --env prod is used, to acknowledge live-target testing.",
     )
+    http_parser.add_argument("--fail-on", default=None, choices=["low", "medium", "high"], help="Exit with code 3 if the verdict is at or above this severity. Use it to gate a release.")
     http_parser.add_argument("--dry-run", action="store_true", help="Show what would be executed, but do not send any HTTP requests.")
     http_parser.add_argument("--mode", type=str, default="default", choices=["default", "recon", "auth-pressure"], help="Assessment mode: default | recon | auth-pressure")
     http_parser.add_argument(
@@ -357,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     http_flow_parser.add_argument("--lint", action="store_true", help="Validate flows TOML structure/types and exit (no network). Non-zero on errors.")
     http_flow_parser.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout in seconds. Default: 10")
     http_flow_parser.add_argument("--max-rps", type=float, default=2.0, help="Max requests per second across the flow. Default: 2.0")
-    http_flow_parser.add_argument("--env", type=str, default="dev", choices=["dev", "stage", "prod"], help="Environment label for this flow. Default: dev")
+    http_flow_parser.add_argument("--env", type=str, default=None, choices=["dev", "stage", "prod"], help="Environment label for this flow. Default: dev for local targets; anything else is treated as prod.")
     http_flow_parser.add_argument(
         "--i-understand-prod",
         action="store_true",
@@ -539,7 +541,7 @@ def render_markdown_summary(summary: Dict[str, Any]) -> str:
         for code in status_codes.keys()
     )
 
-    passed = (error_count == 0) and (not has_server_errors) and (error_rate == 0.0)
+    passed = (error_count == 0) and (not has_server_errors) and (error_rate == 0.0) and not login_is_unthrottled(summary)
 
     lines: List[str] = []
     lines.append("# ✅ CATE Run Passed" if passed else "# ❌ CATE Run Failed")
@@ -564,13 +566,26 @@ def render_markdown_summary(summary: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+SEVERITIES = ("none", "low", "medium", "high")
+
+
+def _signals_for(summary: Dict[str, Any], mode: Optional[str], top_trigger: Optional[str] = None) -> Dict[str, Any]:
+    from cate.contracts import build_and_validate_signals
+
+    summary["mode"] = mode or "default"
+    signals = build_and_validate_signals(summary, strict=False)
+    signals["mode"] = summary["mode"]
+    signals["top_trigger"] = top_trigger
+    return finalize_signals(signals)
+
+
 def write_run_summaries(
     output_path: Path,
     results,
     config: JobConfig,
     env: Optional[str] = None,
     mode: Optional[str] = None,
-) -> None:
+) -> Optional[Dict[str, Any]]:
     """
     Given the main JSONL output path, write:
       - <name>.summary.json
@@ -612,12 +627,7 @@ def write_run_summaries(
         except ContractError as ce:
             print(_color(f"[CATE] Contract error (summary): {ce}", _FG_YELLOW))
 
-        from cate.contracts import build_and_validate_signals
-
-        signals = build_and_validate_signals(summary, strict=False)
-        signals["mode"] = summary.get("mode", "default")
-        signals["top_trigger"] = top_trigger
-        signals = finalize_signals(signals)
+        signals = _signals_for(summary, summary.get("mode"), top_trigger)
 
         try:
             w = validate_signals(signals)
@@ -788,7 +798,7 @@ def run_http_fuzz(
     body_template: Optional[str],
     max_rps: float,
     stop_on_error_rate: float,
-    env: str,
+    env: Optional[str],
     i_understand_prod: bool,
     dry_run: bool,
     headers: Dict[str, str],
@@ -796,15 +806,12 @@ def run_http_fuzz(
     error_window: int,
     mode: str,
     bundle: bool,
+    fail_on: Optional[str] = None,
 ) -> int:
-    # Safety: block real prod runs without explicit flag
-    if env == "prod" and not i_understand_prod and not dry_run:
-        print(
-            _color(
-                "[CATE] Refusing to run against env=prod without --i-understand-prod flag. Aborting.",
-                _FG_RED,
-            )
-        )
+    # Safety: refuse production, and anything that is not clearly local, unless told otherwise
+    env, refusal = resolve_env([url], env, i_understand_prod)
+    if refusal and not dry_run:
+        print(_color(f"[CATE] {refusal} Aborting.", _FG_RED))
         return 1
 
     # DRY RUN
@@ -855,6 +862,7 @@ def run_http_fuzz(
     async def _run() -> int:
         results = await run_job(config)
 
+        signals: Optional[Dict[str, Any]] = None
         output_path: Optional[Path] = None
         if output:
             output_path = Path(output)
@@ -869,7 +877,7 @@ def run_http_fuzz(
 
         if output_path is not None:
             print(_color(f"[CATE] Results written to {output_path}", _FG_GREEN))
-            write_run_summaries(output_path, results, config, env=env, mode=mode)
+            signals = write_run_summaries(output_path, results, config, env=env, mode=mode)
 
             # Bundle: after manifest exists (manifest is written by write_run_summaries)
             if bundle:
@@ -881,6 +889,22 @@ def run_http_fuzz(
                     print(_color(f"[CATE] Failed to bundle artifacts: {exc}", _FG_YELLOW))
 
         summarize_results(results)
+
+        if fail_on:
+            if signals is None:
+                try:
+                    signals = _signals_for(build_run_summary(results, config), mode)
+                except ContractError as ce:
+                    print(_color(f"[CATE] No verdict could be computed ({ce}); failing the gate.", _FG_RED))
+                    return 3
+            if not results:
+                print(_color("[CATE] No requests were sent; failing the gate.", _FG_RED))
+                return 3
+            severity = signals["severity"]
+            if SEVERITIES.index(severity) >= SEVERITIES.index(fail_on):
+                print(_color(f"[CATE] Gate failed: severity {severity.upper()} is at or above {fail_on.upper()}.", _FG_RED))
+                return 3
+            print(_color(f"[CATE] Gate passed: severity {severity.upper()} is below {fail_on.upper()}.", _FG_GREEN))
         return 0
 
     return asyncio.run(_run())
@@ -1148,6 +1172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             error_window=cfg["error_window"],
             mode=args.mode,
             bundle=bool(getattr(args, "bundle", False)),
+            fail_on=args.fail_on,
         )
 
     # http-flow
@@ -1250,9 +1275,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"    Headers: {headers_preview}")
             return 0
 
-        # Safety: block prod unless explicitly acknowledged
-        if args.env == "prod" and not args.i_understand_prod:
-            print(_color("[CATE] Refusing to run flow against env=prod without --i-understand-prod flag. Aborting.", _FG_RED))
+        # Safety: refuse production, and anything that is not clearly local, unless told otherwise
+        step_urls = [_apply_template_functions(step.url, dict(initial_vars)) for step in flow.steps]
+        args.env, refusal = resolve_env(step_urls, args.env, args.i_understand_prod)
+        if refusal:
+            print(_color(f"[CATE] {refusal} Aborting.", _FG_RED))
             return 1
 
         print(

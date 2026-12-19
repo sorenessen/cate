@@ -3,6 +3,12 @@
 All notable changes to **CATE — Calypso Automated Testing Engine** are documented in this file.
 ---
 
+## Unreleased
+
+- **Changed:** a public target with no `--env` is now treated as production and refused. Add `--env dev` or `--env stage` to existing commands that test public systems you are authorized to test.
+- `http-fuzz --fail-on low|medium|high` exits with code 3 so a run can gate a release.
+- `--mode auth-pressure` now reports logins that never slow down repeated failures.
+
 ## v0.3.8 — Recon + Auth Pressure modes (reporting + schema)
 
 - Added: expect_status supports int | list[int] for flows

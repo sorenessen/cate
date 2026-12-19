@@ -106,7 +106,8 @@ This writes `logs/verify/pass.report.html`, `pass.summary.md`, `pass.exit.pass.p
 
 ### Safe by default
 
-- Refuses to run against `env=prod` unless `--i-understand-prod` is provided.  
+- Any target that is not on this machine or a private network is treated as production.
+- Refuses production unless you say otherwise: `--env dev` or `--env stage` for a public test system you are authorized to test, or `--i-understand-prod`.
 - Designed for local and dev environments first.
 
 ---
@@ -523,7 +524,9 @@ This lets you chain flows like:
 
 | Flag | Description |
 |------|-------------|
-| `--env dev` | Environment selection |
+| `--env dev` | Environment label. Without it, local targets are `dev` and everything else is `prod` |
+| `--fail-on high` | `http-fuzz`: exit with code 3 at or above this severity, to gate a release |
+| `--mode auth-pressure` | Reports a login that refuses 20 or more attempts without ever slowing the caller |
 | `--i-understand-prod` | Required to run on prod |
 | `--max-rps` | Requests-per-second governor |
 | `--stop-on-error-rate` | Auto-shutdown on high error rate |

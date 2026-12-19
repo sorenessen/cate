@@ -35,7 +35,7 @@ def write_results_jsonl(path: Path, results: Iterable[Result]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in results:
             data = asdict(r)
-            data["timestamp"] = r.timestamp.isoformat() + "Z"
+            data["timestamp"] = r.timestamp.isoformat()
             f.write(json.dumps(data) + "\n")
 
 
