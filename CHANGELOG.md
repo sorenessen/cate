@@ -5,6 +5,7 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 
 ## Unreleased
 
+- **Added:** `cate app`, a local page for building, checking and running jobs. It saves ordinary job files and runs them through `cate run`, so every safety check still applies. It replaces the earlier UI helper in `ui/`.
 - **Added:** job files. `--save-job PATH` saves a command's settings, and `cate run PATH` runs them, with any options typed after the file winning. Secret header and variable values are saved as `${NAME}` and read from the environment.
 - **Added:** safety limits. `max_rps`, `max_concurrency`, `allowed_envs` and `allowed_hosts` in `$CATE_LIMITS`, `~/.config/cate/limits.toml` or `./cate-limits.toml` cannot be exceeded by any job, profile or option; the strictest value wins. `cate limits` shows them.
 - `scripts/verify.sh` now runs its check through a job file.
@@ -17,7 +18,7 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 - **Security:** recognized secrets are hidden in all output and files. Reports and logs made by earlier versions may contain tokens and cookies.
 - **Security:** response text can no longer add script to the HTML report, or links, images and HTML to the Markdown files. Pages saved by `--save-body` open without running script or loading anything.
 - **Security:** secret headers are not passed on when a redirect goes to another host or port.
-- **Security:** the UI helper serves its own page at `http://127.0.0.1:8787/` and refuses requests from other pages. Opening `ui/index.html` as a file no longer works.
+- Fixed: a missing word list is reported by name instead of as an error trace.
 - Fixed: `http-fuzz` counts a timeout as an error, so `--fail-on` no longer passes a target that never answers.
 - Fixed: `--mode auth-pressure` no longer raises the severity of a login that throttles correctly.
 - `http-fuzz --fail-on low|medium|high` exits with code 3 so a run can gate a release.

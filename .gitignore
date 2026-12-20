@@ -43,3 +43,6 @@ flows_private/
 run.jsonl
 run.json
 run.md
+
+# cate app results
+runs/

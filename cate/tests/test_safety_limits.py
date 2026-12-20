@@ -381,23 +381,3 @@ def test_a_target_that_never_answers_fails_the_gate(app, tmp_path, monkeypatch):
         raise httpx.ReadTimeout("")
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", timeout)
     assert fuzz(tmp_path, app["url"] + "/{payload}", "--fail-on", "high") == 3
-
-
-# ---- web UI helper ----
-def test_ui_helper_only_answers_its_own_page(tmp_path, monkeypatch):
-    pytest.importorskip("fastapi")
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
-    monkeypatch.setenv("CATE_UI_WORKSPACE", str(tmp_path))
-    monkeypatch.setenv("CATE_BIN", "true")
-    from fastapi.testclient import TestClient
-    import ui.api
-
-    client = TestClient(ui.api.app, base_url="http://127.0.0.1:8787")
-    body = {"flow": "f"}
-    assert client.get("/").status_code == 200
-    assert client.get("/runs", headers={"origin": "http://127.0.0.1:8787"}).status_code == 200
-    for headers in ({"origin": "https://site.test"}, {"origin": "null"}, {"sec-fetch-site": "cross-site"}, {"host": "site.test"}):
-        assert client.get("/runs", headers=headers).status_code == 403
-        assert client.post("/run", json=body, headers=headers).status_code == 403
-    assert client.post("/run", json={**body, "flows_file": "/etc/hosts"}).status_code == 400
-    assert client.post("/run", json={**body, "output_prefix": "../../x"}).status_code == 400

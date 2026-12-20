@@ -117,16 +117,26 @@ def job_argv(
     environ: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """The command-line options that a job file stands for."""
-    environ = os.environ if environ is None else environ
     data = load_job(path)
-    command = data["job"]["command"]
+    return settings_argv(parser, data["job"]["command"], data["settings"], path.parent, environ, str(path))
+
+
+def settings_argv(
+    parser: argparse.ArgumentParser,
+    command: str,
+    settings: Mapping[str, Any],
+    base: Path,
+    environ: Optional[Mapping[str, str]] = None,
+    label: str = "job",
+) -> List[str]:
+    """The command-line options for a command and its job settings. Input paths are relative to base."""
+    environ = os.environ if environ is None else environ
     options = _options(_subparser(parser, command))
-    base = path.parent
     argv: List[str] = [command]
 
-    for raw_key, value in data["settings"].items():
+    for raw_key, value in settings.items():
         key = raw_key.replace("-", "_")
-        where = f"{path}: setting {raw_key!r}"
+        where = f"{label}: setting {raw_key!r}"
         if key in NOT_IN_JOBS:
             raise JobError(f"{where} cannot be saved in a job file. Type it on the command line when you run the job.")
         action = options.get(key)
@@ -172,7 +182,47 @@ def _toml_value(value: Any) -> str:
         return repr(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{json.dumps(str(k), ensure_ascii=False)} = {_toml_value(v)}" for k, v in value.items()) + " }"
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def env_refs(settings: Mapping[str, Any]) -> List[str]:
+    """The environment variables a job's settings read, in order of first use."""
+    names: List[str] = []
+    for value in settings.values():
+        items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else [value]
+        for item in items:
+            for name in _ENV_REF.findall(str(item)):
+                if name not in names:
+                    names.append(name)
+    return names
+
+
+def secret_problems(settings: Mapping[str, Any]) -> List[str]:
+    """Settings that would store a secret in plain text. Secrets must be written as ${NAME}."""
+    problems: List[str] = []
+    redactor = Redactor()
+    for raw_key, value in settings.items():
+        key = raw_key.replace("-", "_")
+        if key == "var" and isinstance(value, dict):
+            value = [f"{k}={v}" for k, v in value.items()]
+        for item in value if isinstance(value, list) else [value]:
+            if not isinstance(item, str) or not item:
+                continue
+            if key == "header":
+                name, sep, val = item.partition(":")
+                if sep and is_secret_name(name.strip()) and val.strip() and not _ENV_REF.search(val):
+                    problems.append(f"The {name.strip()} header holds a secret. Write it as ${{NAME}} and set NAME in the environment.")
+                    continue
+            if key == "var":
+                name, sep, val = item.partition("=")
+                if sep and is_secret_name(name.strip()) and val and not _ENV_REF.search(val):
+                    problems.append(f"The variable {name.strip()} holds a secret. Write it as ${{NAME}} and set NAME in the environment.")
+                    continue
+            if not _ENV_REF.search(item) and redactor.text(item) != item:
+                problems.append(f"The {raw_key} setting looks like it contains a secret. Write it as ${{NAME}} and set NAME in the environment.")
+    return problems
 
 
 def _env_name(prefix: str, name: str) -> str:

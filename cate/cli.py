@@ -464,6 +464,15 @@ def build_parser() -> argparse.ArgumentParser:
     # -----------------------------
     # limits (safety ceilings)
     # -----------------------------
+    app_parser = subparsers.add_parser(
+        "app",
+        help="Open the CATE app in your browser",
+        description="Build, check and run job files from a page in your browser. Only this computer can open it.",
+    )
+    app_parser.add_argument("--dir", default=".", help="Folder to work in: jobs are saved in its jobs/ folder and results in runs/. Default: this folder.")
+    app_parser.add_argument("--port", type=int, default=8787, help="Port on 127.0.0.1. Default: 8787. Use 0 for any free port.")
+    app_parser.add_argument("--no-browser", action="store_true", help="Do not open the browser.")
+
     subparsers.add_parser(
         "limits",
         help="Show the safety limits in effect",
@@ -872,9 +881,11 @@ def run_http_fuzz(
     # Safety: refuse production, and anything that is not clearly local, unless told otherwise
     targets = [url.replace(placeholder, "{payload}"), *(f"http://{h}/" for h in allow_hosts)]
     env, refusal = resolve_env(targets, env, i_understand_prod)
-    if refusal and not dry_run:
-        print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
-        return 1
+    if refusal:
+        if not dry_run:
+            print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
+            return 1
+        print(_color(f"[CATE] This run would be refused: {redactor.text(refusal)}", _FG_YELLOW))
     over = ceiling_problem(ceilings or Ceilings(), env, max_rps, concurrency, targets[:1], allow_hosts)
     if over:
         if not dry_run:
@@ -896,6 +907,10 @@ def run_http_fuzz(
         print(_color(f"[CATE] Placeholder: {placeholder}", _FG_CYAN))
         print(_color(f"[CATE] Mode: {mode}", _FG_CYAN))
         return 0
+
+    if not Path(wordlist).is_file():
+        print(_color(f"[CATE] Word list not found: {wordlist}", _FG_RED))
+        return 1
 
     print(_color(f"[CATE] Environment: {env}", _FG_CYAN))
     print(
@@ -1217,6 +1232,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(_color(f"[CATE] Running job {args.job} ({job_args[0]})", _FG_CYAN))
         return main(job_args + extra)
 
+    if args.command == "app":
+        from .app.server import serve
+
+        return serve(Path(args.dir), args.port, open_browser=not args.no_browser)
+
     if args.command == "limits":
         try:
             c = current_ceilings()
@@ -1388,6 +1408,12 @@ def _run_command(args: argparse.Namespace, ceilings: Ceilings) -> int:
                     print(f"    Body: {redactor.text(body_preview)}")
                 if headers_preview:
                     print(f"    Headers: {redactor.headers(headers_preview)}")
+            hosts = parse_hosts(args.allow_host)
+            urls = [_apply_template_functions(step.url, dict(initial_vars)) for step in flow.steps]
+            env, refusal = resolve_env(urls + [f"http://{h}/" for h in hosts], args.env, args.i_understand_prod)
+            refusal = refusal or ceiling_problem(ceilings, env, args.max_rps, 1, urls, hosts)
+            if refusal:
+                print(_color(f"[CATE] This run would be refused: {redactor.text(refusal)}", _FG_YELLOW))
             return 0
 
         # Safety: refuse production, and anything that is not clearly local, unless told otherwise
