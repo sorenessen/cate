@@ -5,6 +5,9 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 
 ## Unreleased
 
+- **Added:** job files. `--save-job PATH` saves a command's settings, and `cate run PATH` runs them, with any options typed after the file winning. Secret header and variable values are saved as `${NAME}` and read from the environment.
+- **Added:** safety limits. `max_rps`, `max_concurrency`, `allowed_envs` and `allowed_hosts` in `$CATE_LIMITS`, `~/.config/cate/limits.toml` or `./cate-limits.toml` cannot be exceeded by any job, profile or option; the strictest value wins. `cate limits` shows them.
+- `scripts/verify.sh` now runs its check through a job file.
 - **Changed:** a public target with no `--env` is now treated as production and refused. Add `--env dev` or `--env stage` to existing commands that test public systems you are authorized to test.
 - **Changed:** CATE only contacts hosts named before the run. Redirects and captured values can no longer lead it to another host. Add `--allow-host HOST` where a redirect to another host is expected.
 - **Changed:** `--max-rps` now covers retries and redirects, spaces requests evenly, and must be above 0. `retry_count` is limited to 10.

@@ -1,0 +1,12 @@
+# CATE job file. Run it with: cate run jobs/verify-smoke.toml
+# Used by scripts/verify.sh and the GitHub check.
+
+[job]
+command = "http-flow"
+description = "Smoke check: run the template-functions demo flow against httpbin.org"
+
+[settings]
+flows_file = "../flows.toml"
+flow = "demo-template-funcs"
+mode = "recon"
+env = "stage"
