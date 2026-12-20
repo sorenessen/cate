@@ -27,6 +27,12 @@ def _normalize_output_prefix(output_prefix: str) -> Path:
     return out
 
 
+def md_code(text: Any) -> str:
+    """Text from the target as Markdown code, so that it cannot add links, images or HTML."""
+    text = " ".join(str(text).split()).replace("`", "'").replace("|", "\\|")
+    return f"`{text}`" if text else ""
+
+
 # -----------------------------
 # Results
 # -----------------------------
@@ -35,7 +41,7 @@ def write_results_jsonl(path: Path, results: Iterable[Result]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in results:
             data = asdict(r)
-            data["timestamp"] = r.timestamp.isoformat() + "Z"
+            data["timestamp"] = r.timestamp.isoformat()
             f.write(json.dumps(data) + "\n")
 
 
@@ -93,10 +99,10 @@ def render_flow_summary_md(
         for r in failing:
             step = r.get("step", "")
             method = r.get("method", "")
-            url = str(r.get("url", "")).replace("|", "\\|")
+            url = md_code(r.get("url", ""))
             status = r.get("status_code", "None")
             latency = r.get("elapsed_ms", "–")
-            error = str(r.get("error") or "").replace("|", "\\|")
+            error = md_code(r.get("error") or "")
             lines.append(f"| {step} | {method} | {url} | {status} | {latency} | {error} |")
         lines.append("")
 
@@ -108,12 +114,12 @@ def render_flow_summary_md(
         for r in results:
             step = r.get("step", "")
             method = r.get("method", "")
-            url = str(r.get("url", "")).replace("|", "\\|")
+            url = md_code(r.get("url", ""))
             status = r.get("status_code", "None")
             ok = "✅" if r.get("ok") else "❌"
             latency = f"{r.get('elapsed_ms', 0.0):.1f}"
             size = r.get("bytes", 0)
-            error = str(r.get("error") or "").replace("|", "\\|")
+            error = md_code(r.get("error") or "")
             lines.append(
                 f"| {step} | {method} | {url} | {status} | {ok} | {latency} | {size} | {error} |"
             )
@@ -190,13 +196,13 @@ def render_signals_md(signals: Dict[str, Any]) -> str:
         if status is not None:
             lines.append(f"- Got: **{status}**")
         if error:
-            lines.append(f"- Error: `{error}`")
+            lines.append(f"- Error: {md_code(error)}")
         lines.append("")
 
     tt = signals.get("top_trigger")
     if isinstance(tt, str) and tt:
         lines.append("## Top trigger")
-        lines.append(f"- Payload: `{tt}`")
+        lines.append(f"- Payload: {md_code(tt)}")
         lines.append("")
 
     counts = signals.get("counts") or {}

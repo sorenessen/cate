@@ -3,6 +3,23 @@
 All notable changes to **CATE — Calypso Automated Testing Engine** are documented in this file.
 ---
 
+## Unreleased
+
+- **Changed:** a public target with no `--env` is now treated as production and refused. Add `--env dev` or `--env stage` to existing commands that test public systems you are authorized to test.
+- **Changed:** CATE only contacts hosts named before the run. Redirects and captured values can no longer lead it to another host. Add `--allow-host HOST` where a redirect to another host is expected.
+- **Changed:** `--max-rps` now covers retries and redirects, spaces requests evenly, and must be above 0. `retry_count` is limited to 10.
+- **Changed:** flags typed on the command line win over the profile.
+- **Changed:** a flow with a missing step, a misspelled setting or a wrong type is refused. `--lint` reports the same errors.
+- **Changed:** a flow in `--flows-file` wins over one with the same name in a sibling `flows/` folder.
+- **Security:** recognized secrets are hidden in all output and files. Reports and logs made by earlier versions may contain tokens and cookies.
+- **Security:** response text can no longer add script to the HTML report, or links, images and HTML to the Markdown files. Pages saved by `--save-body` open without running script or loading anything.
+- **Security:** secret headers are not passed on when a redirect goes to another host or port.
+- **Security:** the UI helper serves its own page at `http://127.0.0.1:8787/` and refuses requests from other pages. Opening `ui/index.html` as a file no longer works.
+- Fixed: `http-fuzz` counts a timeout as an error, so `--fail-on` no longer passes a target that never answers.
+- Fixed: `--mode auth-pressure` no longer raises the severity of a login that throttles correctly.
+- `http-fuzz --fail-on low|medium|high` exits with code 3 so a run can gate a release.
+- `--mode auth-pressure` now reports logins that never slow down repeated failures.
+
 ## v0.3.8 — Recon + Auth Pressure modes (reporting + schema)
 
 - Added: expect_status supports int | list[int] for flows

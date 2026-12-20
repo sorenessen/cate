@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Union
 
 import asyncio
+import difflib
 import re
 import time
 import uuid
@@ -15,6 +16,9 @@ from datetime import datetime, timezone
 
 import httpx
 import tomllib
+
+from .http_client import GuardedClient, send_request, without_secrets
+from .safety import RateLimiter, TargetGuard
 from urllib.parse import quote_plus
 from tomllib import TOMLDecodeError
 
@@ -22,6 +26,10 @@ _TEMPLATE_RE = re.compile(r"{([^}]+)}")
 
 class FlowNotFound(Exception):
     """Raised when a named flow cannot be found."""
+    pass
+
+class FlowInvalid(ValueError):
+    """Raised when a flow cannot be run exactly as written."""
     pass
 
 @dataclass
@@ -79,6 +87,8 @@ class Flow:
     name: str
     description: str
     steps: List[FlowStep]
+    origin: Optional[Path] = None
+    warnings: List[str] = field(default_factory=list)
 
 
 def _load_toml_or_die(file_path: Path) -> dict:
@@ -104,14 +114,44 @@ def _load_toml_or_die(file_path: Path) -> dict:
         ) from e
 
 
+def _merge_flows(path: Path | None) -> tuple[Dict[str, Any], Dict[str, Path], List[str], List[str]]:
+    """Read the flows file and any sibling flows/*.toml. Returns (flows, where each came from, warnings, errors)."""
+    path = Path("flows.toml") if path is None else Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"No flows file found at {path!s}")
+
+    combined: Dict[str, Any] = {}
+    origins: Dict[str, Path] = {}
+    warnings: List[str] = []
+    errors: List[str] = []
+
+    flows_dir = path.parent / "flows"
+    for file in [path, *(sorted(flows_dir.glob("*.toml")) if flows_dir.is_dir() else [])]:
+        section = _load_toml_or_die(file).get("flows", {})
+        if not isinstance(section, dict):
+            errors.append(f"{file}: missing [flows] table or it is not a table.")
+            continue
+        for name, cfg in section.items():
+            if origins.get(name) == path:
+                # The file the operator named is the one that runs.
+                warnings.append(f"Flow '{name}' in {file} is ignored: {path} defines it too.")
+                continue
+            if name in combined:
+                warnings.append(f"Flow '{name}' overridden: {origins[name]} -> {file}")
+            combined[name] = cfg
+            origins[name] = file
+
+    return combined, origins, warnings, errors
+
+
 def load_flows(path: Path | None = None) -> Dict[str, Flow]:
     """
     Load all flows from a TOML file, plus any additional TOML files
     in a sibling `flows/` directory.
 
     Precedence on name collisions:
-      - Flows in the main file (flows.toml) are loaded first
-      - Flows in flows/*.toml are loaded afterwards and override by name
+      - A flow in the main file (flows.toml) always wins
+      - Between files in flows/*.toml, the last one in name order wins
 
     Expected shape in each TOML file:
 
@@ -129,49 +169,13 @@ def load_flows(path: Path | None = None) -> Dict[str, Flow]:
         method = "GET"
         url = "https://example.com/dashboard"
         expect_status = 200
+
+    Flows with missing or broken steps are left out here. load_flow and lint_flows report them.
     """
-    # 1) Resolve the main file
-    if path is None:
-        path = Path("flows.toml")
-    else:
-        path = Path(path)
-
-    if not path.exists():
-        raise FileNotFoundError(f"No flows file found at {path!s}")
-
-    # 2) Load base flows from the main file
-    text = path.read_text(encoding="utf-8")
-    data = _load_toml_or_die(path)
-
-    combined_flows: Dict[str, Any] = {}
-    origins: Dict[str, Path] = {}
-    override_warnings: List[str] = []
-
-    base_flows_section = data.get("flows", {})
-    if isinstance(base_flows_section, dict):
-        for name, cfg in base_flows_section.items():
-            combined_flows[name] = cfg
-            origins[name] = path
-
-    flows_dir = path.parent / "flows"
-    if flows_dir.is_dir():
-        for child in sorted(flows_dir.glob("*.toml")):
-            child_data = _load_toml_or_die(child)
-            child_flows = child_data.get("flows", {})
-            if isinstance(child_flows, dict):
-                for name, cfg in child_flows.items():
-                    if name in combined_flows:
-                        prev = origins.get(name, path)
-                        override_warnings.append(
-                            f"Flow '{name}' overridden: {prev} -> {child}"
-                        )
-                    combined_flows[name] = cfg
-                    origins[name] = child
+    return _build_flows(_merge_flows(path)[0])
 
 
-    if not isinstance(combined_flows, dict):
-        raise ValueError("flows.toml (and any flows/*.toml) must contain a [flows] table.")
-
+def _build_flows(combined_flows: Dict[str, Any]) -> Dict[str, Flow]:
     flows: Dict[str, Flow] = {}
 
     # 4) Build Flow / FlowStep objects from the merged flows dict
@@ -184,14 +188,6 @@ def load_flows(path: Path | None = None) -> Dict[str, Flow]:
         if not isinstance(steps_order, list) or not steps_order:
             # Require explicit step order
             continue
-
-        DEFAULT_KEYS = {
-            "follow_redirects",
-            "retry_count",
-            "retry_backoff_ms",
-            "retry_on_status",
-            "retry_on_timeout",
-        }
 
         flow_defaults: Dict[str, Any] = {}
         for k in DEFAULT_KEYS:
@@ -340,7 +336,7 @@ def load_flows(path: Path | None = None) -> Dict[str, Flow]:
                 cookie_must_contain=cookie_must_contain,
                 follow_redirects=follow_redirects,
                 retry_count=int(retry_count or 0),
-                retry_backoff_ms=int(retry_backoff_ms or 250),
+                retry_backoff_ms=int(retry_backoff_ms),
                 retry_on_status=retry_on_status,
                 retry_on_timeout=retry_on_timeout,
             )
@@ -360,146 +356,112 @@ def load_flows(path: Path | None = None) -> Dict[str, Flow]:
 
 
 def load_flow(name: str, path: Path | None = None) -> Flow:
-    flows = load_flows(path)
-    if name not in flows:
-        raise FlowNotFound(f"Flow '{name}' not found in flows.toml")
-    return flows[name]
+    """Load one flow exactly as written. Raises FlowInvalid instead of skipping a broken step."""
+    combined, origins, warnings, _ = _merge_flows(path)
+    if name not in combined:
+        raise FlowNotFound(f"Flow '{name}' not found in {path or 'flows.toml'}")
+    _, errors = _check_flow(name, combined[name], origins[name])
+    if errors:
+        raise FlowInvalid("\n  - ".join([f"Flow '{name}' has errors and was not run:", *errors]))
+    flow = _build_flows({name: combined[name]})[name]
+    flow.origin = origins[name]
+    flow.warnings = [w for w in warnings if w.startswith(f"Flow '{name}' ")]
+    return flow
+
 
 def lint_flows(path: Path | None = None) -> tuple[dict[str, Flow], list[str], list[str]]:
     """
     Returns: (flows, warnings, errors)
-      - warnings: override/collision messages
-      - errors: structural/type issues that should fail lint
+      - warnings: name collisions and steps that are never used
+      - errors: structural/type issues and unknown settings that should fail lint
     """
-    if path is None:
-        path = Path("flows.toml")
-    else:
-        path = Path(path)
+    combined, origins, warnings, errors = _merge_flows(path)
+    if not combined and not errors:
+        warnings.append("No flows found.")
+    for name, cfg in combined.items():
+        flow_warnings, flow_errors = _check_flow(name, cfg, origins[name])
+        warnings += flow_warnings
+        errors += flow_errors
+    return ({} if errors else _build_flows(combined)), warnings, errors
 
-    if not path.exists():
-        raise FileNotFoundError(f"No flows file found at {path!s}")
 
-    # Load + merge with override warnings (same precedence as load_flows)
-    data = _load_toml_or_die(path)
+# Settings a flow can set once for all its steps
+DEFAULT_KEYS = {"follow_redirects", "retry_count", "retry_backoff_ms", "retry_on_status", "retry_on_timeout"}
+STEP_KEYS = {f.name for f in fields(FlowStep)} - {"name"}
 
-    warnings: List[str] = []
-    errors: List[str] = []
+MAX_RETRIES = 10
+MAX_BACKOFF_MS = 60_000
 
-    combined: Dict[str, Any] = {}
-    origins: Dict[str, Path] = {}
 
-    base = data.get("flows", {})
-    if isinstance(base, dict):
-        for name, cfg in base.items():
-            combined[name] = cfg
-            origins[name] = path
-    else:
-        errors.append(f"{path}: missing [flows] table or it is not a table.")
-        return {}, warnings, errors
+def _is_int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
 
-    flows_dir = path.parent / "flows"
-    if flows_dir.is_dir():
-        for child in sorted(flows_dir.glob("*.toml")):
-            child_data = _load_toml_or_die(child)
-            child_flows = child_data.get("flows", {})
-            if not isinstance(child_flows, dict):
-                errors.append(f"{child}: [flows] table missing or not a table.")
-                continue
-            for name, cfg in child_flows.items():
-                if name in combined:
-                    warnings.append(f"Flow '{name}' overridden: {origins.get(name)} -> {child}")
-                combined[name] = cfg
-                origins[name] = child
 
-    # Structural validation on raw TOML before building Flow objects
-    for flow_name, cfg in combined.items():
-        origin = origins.get(flow_name, path)
-        if not isinstance(cfg, dict):
-            errors.append(f"{origin}: flows.{flow_name} must be a table/object.")
+def _is_strings(x: Any) -> bool:
+    return isinstance(x, str) or (isinstance(x, list) and all(isinstance(i, str) for i in x))
+
+
+def _is_ints(x: Any) -> bool:
+    return _is_int(x) or (isinstance(x, list) and bool(x) and all(_is_int(i) for i in x))
+
+
+# What each setting must look like: (settings, test, description)
+_STEP_RULES = [
+    (("url",), lambda v: isinstance(v, str) and bool(v.strip()), "a non-empty string"),
+    (("method", "body_template", "body_must_contain", "body_must_not_contain", "extract_regex", "extract_json",
+      "extract_header", "extract_cookie", "store_as"), lambda v: isinstance(v, str), "a string"),
+    (("capture_cookies", "stop_on_fail", "require_extracted", "follow_redirects", "retry_on_timeout"),
+     lambda v: isinstance(v, bool), "true or false"),
+    (("expect_status", "retry_on_status"), _is_ints, "an int or a non-empty list of ints"),
+    (("retry_count",), lambda v: _is_int(v) and 0 <= v <= MAX_RETRIES, f"an int from 0 to {MAX_RETRIES}"),
+    (("retry_backoff_ms",), lambda v: _is_int(v) and 0 <= v <= MAX_BACKOFF_MS, f"an int from 0 to {MAX_BACKOFF_MS}"),
+    (("max_latency_ms",), lambda v: _is_int(v) or isinstance(v, float), "a number"),
+    (("cookie_strategy",), lambda v: v in ("first", "last", "all"), '"first", "last" or "all"'),
+    (("header_must_exist", "json_must_exist", "cookie_must_exist"), _is_strings, "a string or a list of strings"),
+    (("headers", "header_must_equal", "header_must_contain", "json_must_equal", "json_must_contain",
+      "cookie_must_equal", "cookie_must_contain"), lambda v: isinstance(v, dict), "a table"),
+]
+
+
+def _unknown(where: str, key: str, known: Iterable[str]) -> str:
+    close = difflib.get_close_matches(key, sorted(known), n=1)
+    return f"{where}.{key} is not a known setting." + (f" Did you mean {close[0]}?" if close else "")
+
+
+def _check_settings(where: str, cfg: Dict[str, Any], known: Set[str]) -> List[str]:
+    errors = [_unknown(where, key, known) for key in cfg if key not in known]
+    for keys, valid, description in _STEP_RULES:
+        errors += [f"{where}.{key} must be {description}." for key in keys
+                   if key in cfg and key in known and not valid(cfg[key])]
+    return errors
+
+
+def _check_flow(name: str, cfg: Any, origin: Path) -> tuple[List[str], List[str]]:
+    """Returns (warnings, errors) for one flow, without sending anything."""
+    where = f"{origin}: flows.{name}"
+    if not isinstance(cfg, dict):
+        return [], [f"{where} must be a table."]
+
+    tables = {k: v for k, v in cfg.items() if isinstance(v, dict)}
+    settings = {k: v for k, v in cfg.items() if k not in tables and k not in ("steps", "description")}
+    errors = _check_settings(where, settings, DEFAULT_KEYS)
+
+    order = cfg.get("steps")
+    if not isinstance(order, list) or not order or not all(isinstance(s, str) and s.strip() for s in order):
+        return [], errors + [f"{where}.steps must be a non-empty list of step names."]
+    if len(set(order)) != len(order):
+        errors.append(f"{where}.steps contains duplicate step names.")
+
+    for step in dict.fromkeys(order):
+        if step not in tables:
+            errors.append(f"{where} references step '{step}' but no table [flows.{name}.{step}] exists.")
             continue
+        if "url" not in tables[step]:
+            errors.append(f"{where}.{step}.url is required.")
+        errors += _check_settings(f"{where}.{step}", tables[step], STEP_KEYS)
 
-        steps = cfg.get("steps")
-        if not isinstance(steps, list) or not steps:
-            errors.append(f"{origin}: flows.{flow_name}.steps must be a non-empty array.")
-            continue
-
-        steps_as_str = []
-        for s in steps:
-            if not isinstance(s, str) or not s.strip():
-                errors.append(f"{origin}: flows.{flow_name}.steps contains a non-string/empty step name: {s!r}")
-            else:
-                steps_as_str.append(s.strip())
-
-        # duplicate step names in order list
-        if len(set(steps_as_str)) != len(steps_as_str):
-            errors.append(f"{origin}: flows.{flow_name}.steps contains duplicate step names.")
-
-        # step tables present?
-        step_tables = {k: v for k, v in cfg.items() if isinstance(v, dict) and k not in ("steps", "description")}
-        for step_name in steps_as_str:
-            if step_name not in step_tables:
-                errors.append(f"{origin}: flows.{flow_name} references step '{step_name}' but no table [flows.{flow_name}.{step_name}] exists.")
-                continue
-
-            scfg = step_tables[step_name]
-            url = scfg.get("url")
-            if not isinstance(url, str) or not url.strip():
-                errors.append(f"{origin}: flows.{flow_name}.{step_name}.url is required and must be a non-empty string.")
-
-            expect_status = scfg.get("expect_status")
-            if expect_status is not None:
-                if isinstance(expect_status, int):
-                    pass
-                elif isinstance(expect_status, list) and all(isinstance(s, int) for s in expect_status):
-                    pass
-                else:
-                    errors.append(f"{origin}: flows.{flow_name}.{step_name}.expect_status must be int or list[int].")
-
-
-            retry_count = scfg.get("retry_count")
-            if retry_count is not None and not isinstance(retry_count, int):
-                errors.append(f"{origin}: flows.{flow_name}.{step_name}.retry_count must be an int if set.")
-
-            retry_backoff_ms = scfg.get("retry_backoff_ms")
-            if retry_backoff_ms is not None and not isinstance(retry_backoff_ms, int):
-                errors.append(f"{origin}: flows.{flow_name}.{step_name}.retry_backoff_ms must be an int if set.")
-
-            retry_on_status = scfg.get("retry_on_status")
-            if retry_on_status is not None:
-                ok = isinstance(retry_on_status, int) or (
-                    isinstance(retry_on_status, list) and all(isinstance(x, int) for x in retry_on_status)
-                )
-                if not ok:
-                    errors.append(f"{origin}: flows.{flow_name}.{step_name}.retry_on_status must be an int or list[int].")
-
-            headers = scfg.get("headers")
-            if headers is not None and not isinstance(headers, dict):
-                errors.append(f"{origin}: flows.{flow_name}.{step_name}.headers must be a table/object if set.")
-
-            max_latency_ms = scfg.get("max_latency_ms")
-            if max_latency_ms is not None and not isinstance(max_latency_ms, (int, float)):
-                errors.append(f"{origin}: flows.{flow_name}.{step_name}.max_latency_ms must be a number if set.")
-
-            # Validate simple string/list fields you already support
-            for key in ("header_must_exist", "json_must_exist", "cookie_must_exist"):
-                val = scfg.get(key)
-                if val is not None and not (
-                    isinstance(val, str) or (isinstance(val, list) and all(isinstance(x, str) for x in val))
-                ):
-                    errors.append(f"{origin}: flows.{flow_name}.{step_name}.{key} must be a string or list[string].")
-
-            for key in ("header_must_equal", "header_must_contain", "json_must_equal", "json_must_contain", "cookie_must_equal", "cookie_must_contain"):
-                val = scfg.get(key)
-                if val is not None and not isinstance(val, dict):
-                    errors.append(f"{origin}: flows.{flow_name}.{step_name}.{key} must be a table/object if set.")
-
-    # If structural errors exist, don't attempt building Flow objects (avoids confusing follow-on errors)
-    if errors:
-        return {}, warnings, errors
-
-    # Build Flow objects using your existing loader (single source of truth)
-    flows = load_flows(path)
-    return flows, warnings, errors
+    warnings = [f"{where}.{k} is never used: it is not listed in steps." for k in tables if k not in order]
+    return warnings, errors
 
 
 def _apply_template_functions(template: str, vars: Dict[str, Any]) -> str:
@@ -586,6 +548,28 @@ def _apply_template_functions(template: str, vars: Dict[str, Any]) -> str:
         return template
 
 
+def _template_vars(template: str) -> Set[str]:
+    """Names of the variables a template uses: {a} and {upper(a)} both use a."""
+    names = set()
+    for expr in _TEMPLATE_RE.findall(template):
+        if "(" in expr:
+            expr = expr.split("(", 1)[1].rstrip().removesuffix(")")
+        names.add(expr.strip())
+    return names
+
+
+def guard_for_flow(flow: Flow, initial_vars: Optional[Dict[str, Any]], allow_hosts: Iterable[str] = ()) -> TargetGuard:
+    """Allow the hosts in the flow as the operator wrote it, before anything is captured from a response."""
+    return TargetGuard([_apply_template_functions(s.url, dict(initial_vars or {})) for s in flow.steps], allow_hosts)
+
+
+def _host_is_named(guard: TargetGuard, url: str) -> bool:
+    try:
+        return guard.is_named(httpx.URL(url))
+    except httpx.InvalidURL:
+        return False  # it cannot be sent either
+
+
 async def _run_flow_async(
     flow: Flow,
     timeout: float = 10.0,
@@ -594,6 +578,7 @@ async def _run_flow_async(
     ignore_step_stop_flags: bool = False,
     initial_vars: Optional[Dict[str, Any]] = None,
     mode: str = "normal",
+    allow_hosts: Iterable[str] = (),
 ) -> List[Dict[str, Any]]:
 
 
@@ -634,22 +619,20 @@ async def _run_flow_async(
 
     results: List[Dict[str, Any]] = []
 
-    async with httpx.AsyncClient(
+    limiter = RateLimiter(max_rps)
+    guard = guard_for_flow(flow, initial_vars, allow_hosts)
+
+    async with GuardedClient(
+        guard=guard,
+        limiter=limiter,
         timeout=timeout,
         cookies=state["cookies"],
-        follow_redirects=True,
     ) as client:
 
-        last_start = 0.0
+        captured: Set[str] = set()  # variables whose value came from a response
 
         for step in flow.steps:
-            # RPS governor
-            if max_rps > 0 and last_start > 0:
-                min_interval = 1.0 / max_rps
-                now = time.perf_counter()
-                delta = now - last_start
-                if delta < min_interval:
-                    await asyncio.sleep(min_interval - delta)
+            await limiter.wait()
 
             method = step.method
             url_template = step.url
@@ -675,6 +658,10 @@ async def _run_flow_async(
             url = interpolate(url_template) or url_template
             data = interpolate(body_template)
 
+            # A host built only from the operator's own values ({random(8)}.example.test) is theirs to choose.
+            if not _template_vars(url_template) & captured:
+                guard.name(url)
+
             # per-step headers with interpolation
             headers: Optional[Dict[str, str]] = None
             if step.headers:
@@ -682,6 +669,10 @@ async def _run_flow_async(
                     key: interpolate(value) or value
                     for key, value in step.headers.items()
                 }
+
+            # A response chose this host, so it does not get the operator's credentials.
+            if headers and not _host_is_named(guard, url):
+                headers = without_secrets(headers)
 
             headers_dict: Dict[str, str] = {}
 
@@ -694,6 +685,8 @@ async def _run_flow_async(
 
 
             started = time.perf_counter()
+            waited = 0.0
+            attempts = 0
             try:
                 # Per-step override: default True (browser-like)
                 if step.follow_redirects is None:
@@ -705,7 +698,7 @@ async def _run_flow_async(
 
                 # Retry settings
                 retry_count = int(getattr(step, "retry_count", 0) or 0)
-                backoff_ms = int(getattr(step, "retry_backoff_ms", 250) or 250)
+                backoff_ms = step.retry_backoff_ms
                 retry_on_status = getattr(step, "retry_on_status", None) or [429, 500, 502, 503, 504]
                 retry_on_timeout = bool(getattr(step, "retry_on_timeout", True))
                 # Recon mode should be non-amplifying: no retries
@@ -714,18 +707,22 @@ async def _run_flow_async(
 
                 resp = None
                 last_exc: Optional[Exception] = None
-                attempts = 0
 
                 for attempt in range(retry_count + 1):
                     attempts = attempt + 1
+                    if attempt:
+                        waited += await limiter.wait()
                     try:
-                        resp = await client.request(
-                            method,
-                            url,
-                            data=data,
+                        resp = await send_request(
+                            client,
+                            method=method,
+                            url=url,
                             headers=headers,
+                            data=data,
+                            timeout=timeout,
                             follow_redirects=step_follow,
                         )
+                        waited += resp.extensions["cate_waited"]
 
                         # Retry on selected status codes (transient)
                         if resp.status_code in retry_on_status and attempt < retry_count:
@@ -751,7 +748,8 @@ async def _run_flow_async(
                     raise RuntimeError("request failed without response")
 
 
-                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                # Time spent waiting for a rate-limit slot is ours, not the target's.
+                elapsed_ms = (time.perf_counter() - started - waited) * 1000.0
                 status = resp.status_code
                 size = len(resp.content)
                 body_text: Optional[str] = None  # lazy
@@ -801,6 +799,16 @@ async def _run_flow_async(
                 ok = True
                 error_msg_parts: List[str] = []
                 assertions: Dict[str, bool] = {}
+
+                blocked_host = resp.extensions.get("cate_blocked_redirect")
+                if blocked_host:
+                    ok = False
+                    assertions["redirect_allowed_ok"] = False
+                    error_msg_parts.append(
+                        f"redirect to {blocked_host} was not followed because that host is not part of this run; "
+                        f"set follow_redirects = false to expect it, or add --allow-host {blocked_host} "
+                        "if you are authorized to test it"
+                    )
 
                 # Status assertion
                 if step.expect_status is not None:
@@ -1320,7 +1328,7 @@ async def _run_flow_async(
                 )
 
             except Exception as exc:
-                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                elapsed_ms = (time.perf_counter() - started - waited) * 1000.0
 
                 # right before results.append(...) in the except:
                 mode_meta: Dict[str, Any] = {}
@@ -1353,7 +1361,8 @@ async def _run_flow_async(
                     }
                 )
 
-            last_start = time.perf_counter()
+            if step.store_as:
+                captured.add(step.store_as)
 
             # Early stop if this step failed and either:
             #  - global stop_on_first_failure is True, or
@@ -1380,7 +1389,8 @@ def run_flow(
     stop_on_first_failure: bool = False,
     ignore_step_stop_flags: bool = False,
     initial_vars: Optional[Dict[str, Any]] = None,
-    mode: str = "normal") -> List[Dict[str, Any]]:
+    mode: str = "normal",
+    allow_hosts: Iterable[str] = ()) -> List[Dict[str, Any]]:
     """
     Synchronous wrapper around _run_flow_async.
     """
@@ -1393,5 +1403,6 @@ def run_flow(
             ignore_step_stop_flags=ignore_step_stop_flags,
             initial_vars=initial_vars,
             mode=mode,
+            allow_hosts=allow_hosts,
         )
     )

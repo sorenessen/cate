@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncIterator, List, Optional
@@ -12,7 +11,8 @@ from urllib.parse import quote
 import httpx
 
 from .models import JobConfig, Result
-from .http_client import send_request
+from .http_client import GuardedClient, send_request
+from .safety import RateLimiter, TargetGuard, host_of
 
 
 async def iter_wordlist(path: Path) -> AsyncIterator[str]:
@@ -35,8 +35,11 @@ async def run_job(config: JobConfig) -> List[Result]:
     sem = asyncio.Semaphore(config.concurrency)
     timeout = httpx.Timeout(config.timeout_seconds)
 
-    # For global RPS throttling
-    recent_times = deque(maxlen=100)
+    limiter = RateLimiter(config.max_rps)
+    template = config.target.url.replace(config.placeholder, "{payload}")
+    guard = TargetGuard([template], config.allow_hosts)
+    # The operator asked to vary the host itself, so each host in the wordlist is one they named.
+    payload_in_host = "{payload}" in host_of(template)
 
     # For stop-on-error-rate
     recent_errors = deque(maxlen=config.error_window)
@@ -45,24 +48,7 @@ async def run_job(config: JobConfig) -> List[Result]:
     # Queue + fixed worker pool (prevents “task per payload” blowups)
     q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=max(100, config.concurrency * 10))
 
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-
-        async def throttle_rps() -> None:
-            # Keep global rate under config.max_rps
-            while True:
-                now = time.time()
-                if not recent_times:
-                    break
-                elapsed = now - recent_times[0]
-                if elapsed <= 0:
-                    await asyncio.sleep(0.01)
-                    continue
-                current_rps = len(recent_times) / elapsed
-                if current_rps > config.max_rps:
-                    await asyncio.sleep(0.01)
-                else:
-                    break
-            recent_times.append(time.time())
+    async with GuardedClient(guard=guard, limiter=limiter, timeout=timeout) as client:
 
         def apply_payload_url(s: str, payload: str) -> str:
             # URL substitution: honor urlencode_payload
@@ -87,7 +73,9 @@ async def run_job(config: JobConfig) -> List[Result]:
                         continue
 
 
-                    await throttle_rps()
+                    await limiter.wait()
+                    if stop_flag["stop"]:  # decided while this request was waiting
+                        continue
 
                     async with sem:
                         url = config.target.url
@@ -107,7 +95,12 @@ async def run_job(config: JobConfig) -> List[Result]:
                             else:
                                 body = payload  # raw
 
+                        if payload_in_host:
+                            guard.name(url)
+
                         start = datetime.now(timezone.utc)
+                        waited = 0.0
+                        blocked_redirect: Optional[str] = None
                         error: Optional[str] = None
                         status_code: Optional[int] = None
                         content_length: Optional[int] = None
@@ -123,10 +116,14 @@ async def run_job(config: JobConfig) -> List[Result]:
                             )
                             status_code = resp.status_code
                             content_length = len(resp.content)
+                            extensions = getattr(resp, "extensions", {})
+                            waited = extensions.get("cate_waited", 0.0)
+                            blocked_redirect = extensions.get("cate_blocked_redirect")
                         except Exception as exc:  # noqa: BLE001
-                            error = str(exc)
+                            # A timeout has no message of its own, and an empty error would count as success.
+                            error = f"{type(exc).__name__}: {exc}".rstrip(": ")
 
-                        elapsed_ms = (datetime.now(timezone.utc) - start).total_seconds() * 1000.0
+                        elapsed_ms = ((datetime.now(timezone.utc) - start).total_seconds() - waited) * 1000.0
 
                         # Collect result
                         results.append(
@@ -138,6 +135,7 @@ async def run_job(config: JobConfig) -> List[Result]:
                                 error=error,
                                 timestamp=start,
                                 effective_url=url,
+                                blocked_redirect=blocked_redirect,
                             )
                         )
 

@@ -10,10 +10,11 @@ import pathlib
 import subprocess
 from typing import Dict, Optional
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
+
+from cate.redact import Redactor
 
 # -----------------------------------------------------------------------------
 # Config
@@ -26,13 +27,29 @@ CATE_BIN = os.environ.get("CATE_BIN", "cate")
 
 app = FastAPI(title="CATE UI Bridge", version="0.1")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # tighten later if you want
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# This helper starts runs on this machine and has no sign-in, so only its own page may use it:
+#   uvicorn ui.api:app --host 127.0.0.1 --port 8787   then open http://127.0.0.1:8787/
+LOCAL_NAMES = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.middleware("http")
+async def only_this_page(request: Request, call_next):
+    # The Host check stops a web site that points its own name at 127.0.0.1.
+    if request.url.hostname not in LOCAL_NAMES:
+        return JSONResponse({"detail": "Open this page at http://127.0.0.1."}, status_code=403)
+    # Browsers say which page sent a request. Other sites, and pages opened from a file, are refused.
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
+        return JSONResponse({"detail": "Requests from other pages are not allowed."}, status_code=403)
+    if request.headers.get("sec-fetch-site", "none") not in ("none", "same-origin"):
+        return JSONResponse({"detail": "Requests from other pages are not allowed."}, status_code=403)
+    return await call_next(request)
+
+
+@app.get("/")
+@app.get("/index.html")
+def index():
+    return FileResponse(str(pathlib.Path(__file__).with_name("index.html")))
 
 # -----------------------------------------------------------------------------
 # In-memory run registry (v1)
@@ -61,7 +78,7 @@ class RunRequest(BaseModel):
     max_rps: float = 3.0
     stop_on_error_rate: float = 0.5
     vars: Dict[str, str] = {}   # {"username":"x","password":"y"}
-    output_prefix: Optional[str] = None  # if provided, used as output prefix
+    output_prefix: Optional[str] = None  # a name inside the run's own folder
 
 def _ensure_workspace() -> pathlib.Path:
     p = pathlib.Path(DEFAULT_WORKSPACE).expanduser().resolve()
@@ -115,22 +132,24 @@ async def start_run(req: RunRequest):
     # Choose output prefix
     # For http-flow, CATE typically writes <prefix>.(jsonl|summary etc) depending on your implementation.
     # We'll use an output prefix inside the run folder.
-    output_prefix = req.output_prefix or str(out_dir / "run")
+    output_prefix = str(_safe_join(out_dir, req.output_prefix or "run"))
+    flows_file = str(_safe_join(pathlib.Path.cwd().resolve(), req.flows_file))
 
     # Build CLI args (adjust to your actual CLI flags if needed)
     cmd = [
         CATE_BIN,
         "http-flow",
-        "--flows-file", req.flows_file,
-        "--flow", req.flow,
-        "--mode", req.mode,
-        "--max-rps", str(req.max_rps),
-        "--output", output_prefix,
+        # "--flag=value" keeps a value that starts with "--" from being read as another flag
+        f"--flows-file={flows_file}",
+        f"--flow={req.flow}",
+        f"--mode={req.mode}",
+        f"--max-rps={req.max_rps}",
+        f"--output={output_prefix}",
     ]
 
 
     for k, v in (req.vars or {}).items():
-        cmd += ["--var", f"{k}={v}"]
+        cmd.append(f"--var={k}={v}")
 
     # Spawn process
     try:
@@ -164,7 +183,7 @@ async def start_run(req: RunRequest):
 
     # Seed a header line into stream
     await QUEUES[run_id].put(f"[CATE_UI] started run_id={run_id}")
-    await QUEUES[run_id].put(f"[CATE_UI] cmd: {' '.join(cmd)}")
+    await QUEUES[run_id].put(f"[CATE_UI] cmd: {Redactor().command(cmd)}")
     await QUEUES[run_id].put(f"[CATE_UI] output_dir: {out_dir}")
 
     # Start pump task
@@ -226,4 +245,5 @@ def get_artifact(run_id: str = Query(...), path: str = Query(...)):
         raise HTTPException(status_code=404, detail="File not found")
 
     # Use FileResponse to let browser render/download
-    return FileResponse(str(fp))
+    # The sandbox keeps script in a saved page from using this helper.
+    return FileResponse(str(fp), headers={"Content-Security-Policy": "sandbox allow-scripts"})
