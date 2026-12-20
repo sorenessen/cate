@@ -1,0 +1,15 @@
+# CATE safety limits. Copy to ~/.config/cate/limits.toml, or to cate-limits.toml in a project,
+# or point CATE_LIMITS at it. Every setting is optional; the strictest value across files wins.
+# Show the limits in effect with: cate limits
+
+# Highest requests per second any run may use, retries and redirects included.
+max_rps = 20
+
+# Most requests in flight at once (http-fuzz --concurrency).
+max_concurrency = 10
+
+# Environments a run may be labelled with: any of "dev", "stage", "prod".
+allowed_envs = ["dev", "stage"]
+
+# Hosts a run may contact. "*.example.com" allows any name under example.com, not example.com itself.
+allowed_hosts = ["127.0.0.1", "localhost"]

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import httpx
 
 from cate import __version__
+from .ceilings import Ceilings, CeilingsError, ceiling_problem, current_ceilings
 from .contracts import ContractError, validate_signals, validate_summary
 from .engine import run_job
 from .flows import FlowNotFound, _apply_template_functions, guard_for_flow, lint_flows, load_flow, load_flows, run_flow
@@ -26,11 +27,12 @@ from .logging_utils import (
     write_signals_json,
     write_signals_md,
 )
+from .jobs import JobError, job_argv, save_job, split_run_args
 from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
 from .redact import Redactor, is_secret_name, printable, redact_flow_results
 from .reporting import write_report_md
-from .safety import BlockedTarget, TargetGuard, host_of, resolve_env
+from .safety import BlockedTarget, TargetGuard, blocked_by_limits, host_of, resolve_env, set_host_ceiling
 from .signals import finalize_signals, login_is_unthrottled
 
 # -----------------------------
@@ -375,6 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     http_parser.add_argument("--fail-on", default=None, choices=["low", "medium", "high"], help="Exit with code 3 if the verdict is at or above this severity. Use it to gate a release.")
     http_parser.add_argument("--dry-run", action="store_true", help="Show what would be executed, but do not send any HTTP requests.")
     http_parser.add_argument("--mode", type=str, default="default", choices=["default", "recon", "auth-pressure"], help="Assessment mode: default | recon | auth-pressure")
+    http_parser.add_argument("--save-job", metavar="PATH", default=None, help="Also save these settings as a job file at PATH, to run later with: cate run PATH. Secrets are not saved.")
     http_parser.add_argument(
         "--bundle",
         action="store_true",
@@ -439,10 +442,32 @@ def build_parser() -> argparse.ArgumentParser:
     http_flow_parser.add_argument("--no-summary-md", action="store_true", help="Do not write <output>.summary.md")
     http_flow_parser.add_argument("--no-summary-json", action="store_true", help="Do not write <output>.summary.json")
     http_flow_parser.add_argument("--quiet", action="store_true", help="Suppress 'Wrote:' line (still prints errors)")
+    http_flow_parser.add_argument("--save-job", metavar="PATH", default=None, help="Also save these settings as a job file at PATH, to run later with: cate run PATH. Secrets are not saved.")
     http_flow_parser.add_argument(
         "--bundle",
         action="store_true",
         help="Create a <output>.bundle.zip from the manifest + listed artifacts (requires --output).",
+    )
+
+    # -----------------------------
+    # run (a saved job file)
+    # -----------------------------
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run a saved job file",
+        description="Run a job file. Options typed after the file are added to it and win over it, "
+        "for example: cate run jobs/login.toml --dry-run",
+    )
+    run_parser.add_argument("job", help="Path to the job file (.toml).")
+    run_parser.add_argument("extra", nargs=argparse.REMAINDER, help="Options for the job's command, typed after the file.")
+
+    # -----------------------------
+    # limits (safety ceilings)
+    # -----------------------------
+    subparsers.add_parser(
+        "limits",
+        help="Show the safety limits in effect",
+        description="Show the safety limits that no job, profile or option can go above, and where they are set.",
     )
 
     return parser
@@ -833,6 +858,7 @@ def run_http_fuzz(
     bundle: bool,
     fail_on: Optional[str] = None,
     allow_hosts: Sequence[str] = (),
+    ceilings: Optional[Ceilings] = None,
 ) -> int:
     problem = limit_problem(max_rps, concurrency)
     if problem:
@@ -849,6 +875,12 @@ def run_http_fuzz(
     if refusal and not dry_run:
         print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
         return 1
+    over = ceiling_problem(ceilings or Ceilings(), env, max_rps, concurrency, targets[:1], allow_hosts)
+    if over:
+        if not dry_run:
+            print(_color(f"[CATE] {redactor.text(over)} Aborting.", _FG_RED))
+            return 1
+        print(_color(f"[CATE] This run would be refused: {redactor.text(over)}", _FG_YELLOW))
 
     # DRY RUN
     if dry_run:
@@ -905,9 +937,9 @@ def run_http_fuzz(
         target.url = redactor.text(target.url)
         blocked = Counter(r.blocked_redirect for r in results if r.blocked_redirect)
         for host, n in blocked.most_common():
-            print(_color(
-                f"[CATE] {n} redirect(s) to {host} were not followed: that host is not part of this run. "
-                f"If you are authorized to test it, add --allow-host {host}.", _FG_YELLOW))
+            why = ("that host is not in the allowed hosts of the limits file." if blocked_by_limits(host) else
+                   f"that host is not part of this run. If you are authorized to test it, add --allow-host {host}.")
+            print(_color(f"[CATE] {n} redirect(s) to {host} were not followed: {why}", _FG_YELLOW))
 
         signals: Optional[Dict[str, Any]] = None
         output_path: Optional[Path] = None
@@ -1172,6 +1204,57 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "run":
+        try:
+            job_args = job_argv(parser, Path(args.job))
+        except JobError as e:
+            print(_color(f"[CATE] {e}", _FG_RED))
+            return 1
+        extra = split_run_args(args.extra)
+        if extra[:1] and not extra[0].startswith("-"):
+            print(_color(f"[CATE] Unexpected {extra[0]!r} after the job file. Only options may follow it.", _FG_RED))
+            return 1
+        print(_color(f"[CATE] Running job {args.job} ({job_args[0]})", _FG_CYAN))
+        return main(job_args + extra)
+
+    if args.command == "limits":
+        try:
+            c = current_ceilings()
+        except CeilingsError as e:
+            print(_color(f"[CATE] {e}", _FG_RED))
+            return 1
+        if not c.active:
+            print("[CATE] No limits file found. Only the built-in checks apply.")
+            print("       Limits are read from $CATE_LIMITS, ~/.config/cate/limits.toml and ./cate-limits.toml.")
+            return 0
+        print("[CATE] Safety limits in effect (the strictest value wins):")
+        for line in c.describe():
+            print(f"  {line}")
+        return 0
+
+    if getattr(args, "save_job", None):
+        try:
+            needed = save_job(parser, args, Path(args.save_job))
+        except (JobError, OSError) as e:
+            print(_color(f"[CATE] Job not saved: {e}", _FG_RED))
+            return 1
+        print(_color(f"[CATE] Saved job file {args.save_job}. Run it with: cate run {args.save_job}", _FG_GREEN))
+        if needed:
+            print(_color(f"[CATE] Before running it, set these environment variables: {', '.join(needed)}", _FG_YELLOW))
+
+    try:
+        ceilings = current_ceilings()
+    except CeilingsError as e:
+        print(_color(f"[CATE] {e} Aborting.", _FG_RED))
+        return 1
+    set_host_ceiling(ceilings.host_allowed if ceilings.host_lists else None)
+    try:
+        return _run_command(args, ceilings)
+    finally:
+        set_host_ceiling(None)
+
+
+def _run_command(args: argparse.Namespace, ceilings: Ceilings) -> int:
     # http-fuzz
     if args.command == "http-fuzz":
         cfg = build_effective_config(args)
@@ -1196,6 +1279,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             bundle=bool(getattr(args, "bundle", False)),
             fail_on=args.fail_on,
             allow_hosts=parse_hosts(args.allow_host),
+            ceilings=ceilings,
         )
 
     # http-flow
@@ -1313,6 +1397,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.env, refusal = resolve_env(step_urls, args.env, args.i_understand_prod)
         if refusal:
             print(_color(f"[CATE] {redactor.text(refusal)} Aborting.", _FG_RED))
+            return 1
+        over = ceiling_problem(ceilings, args.env, args.max_rps, 1, step_urls[: len(flow.steps)], allow_hosts)
+        if over:
+            print(_color(f"[CATE] {redactor.text(over)} Aborting.", _FG_RED))
             return 1
 
         print(
@@ -1450,8 +1538,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(_color("[CATE] Flow completed successfully.", _FG_GREEN))
         return 0
 
-    parser.error("Unknown command")
-    return 1
+    print(_color(f"[CATE] Unknown command {args.command!r}.", _FG_RED))
+    return 2
 
 
 if __name__ == "__main__":

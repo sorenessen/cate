@@ -48,13 +48,9 @@ if [[ "${VERIFY_NO_SNAPSHOT:-}" != "1" ]]; then
   SNAPSHOT_ARGS=(--exit-snapshot)
 fi
 
-# Run a known-safe demo flow
-"${CATE_CMD[@]}" http-flow \
-  --flows-file flows.toml \
-  --flow demo-template-funcs \
+# Run a known-safe demo flow, saved as a job file
+"${CATE_CMD[@]}" run jobs/verify-smoke.toml \
   --output "${OUT_PREFIX}" \
-  --mode recon \
-  --env stage \
   "${SNAPSHOT_ARGS[@]}"
 
 # Required artifacts (snapshot optional)

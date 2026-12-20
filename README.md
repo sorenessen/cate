@@ -84,6 +84,8 @@ This writes `logs/verify/pass.report.html`, `pass.summary.md`, `pass.exit.pass.p
   - [Custom headers](#custom-headers)
   - [Rate limiting and error controls](#rate-limiting-and-error-controls)
 - [Interactive Reports (HTML)](#interactive-reports-html)
+- [Job files (`cate run`)](#job-files-cate-run)
+- [Safety limits (`cate limits`)](#safety-limits-cate-limits)
 - [Profiles (`profiles.toml`)](#profiles-profilestoml)
 - [Output format (JSONL)](#output-format-jsonl)
 - [Logging and reports (v0.2)](#logging-and-reports-v02)
@@ -180,6 +182,84 @@ cate http-flow \
   ```
 
 ---
+## Job files (`cate run`)
+
+A job file saves everything a test needs, so it can be run again the same way, by a person or a
+build pipeline. Save what you just typed by adding `--save-job`:
+
+```bash
+cate http-fuzz --url http://127.0.0.1:8000/login --method POST \
+  --body-template "username=analyst&password={payload}" --wordlist passwords.txt \
+  --header "Authorization: Bearer $TOKEN" --max-rps 20 --mode auth-pressure --fail-on high \
+  --dry-run --save-job jobs/login.toml
+```
+
+```toml
+# jobs/login.toml
+[job]
+command = "http-fuzz"
+
+[settings]
+url = "http://127.0.0.1:8000/login"
+method = "POST"
+body_template = "username=analyst&password={payload}"
+wordlist = "../passwords.txt"
+header = ["Authorization: Bearer ${CATE_HEADER_AUTHORIZATION}"]
+max_rps = 20.0
+fail_on = "high"
+mode = "auth-pressure"
+```
+
+Run it, adding any options you want to change. Options typed after the file win over it:
+
+```bash
+CATE_HEADER_AUTHORIZATION=... cate run jobs/login.toml
+cate run jobs/login.toml --dry-run --max-rps 5
+```
+
+- **Settings** use the command's own option names (`max_rps` or `max-rps`), so a job can do nothing
+  the command line cannot. `[job] command` is `http-fuzz` or `http-flow`. Flow variables can be a list
+  (`var = ["base=http://127.0.0.1:8000"]`) or a table (`var = { base = "http://127.0.0.1:8000" }`).
+- **Secrets are never saved.** `--save-job` replaces secret header and variable values with
+  `${NAME}`, read from the environment when the job runs, and tells you which variables to set. A
+  secret in any other setting, such as a token in the URL, stops the save. A missing variable stops
+  the run.
+- **Paths** to input files (`wordlist`, `flows_file`) are relative to the job file. Output paths are
+  relative to where you run it.
+- **Some options must be typed** each time and cannot be saved: `--i-understand-prod` and
+  `--dry-run`.
+
+---
+
+## Safety limits (`cate limits`)
+
+A security officer can set limits that no job, profile or option can go above. Copy
+[`cate-limits.example.toml`](cate-limits.example.toml) and keep what you need:
+
+```toml
+max_rps = 20
+max_concurrency = 10
+allowed_envs = ["dev", "stage"]
+allowed_hosts = ["127.0.0.1", "localhost", "*.staging.example.com"]
+```
+
+CATE reads every one of these files that exists, and the strictest value wins, so adding a file can
+only tighten the limits:
+
+1. the file named by `CATE_LIMITS` (it must exist if the variable is set);
+2. `~/.config/cate/limits.toml`;
+3. `cate-limits.toml` in the folder CATE is run from, for limits kept and reviewed with a project.
+
+A run that would go above a limit is refused before anything is sent. `allowed_hosts` also holds
+during the run: a redirect to a host that is not listed is not followed, even if `--allow-host` names
+it. A limits file that cannot be read or checked stops every run. `cate limits` shows the limits in
+effect and the file each one comes from.
+
+These limits stop mistakes and keep a shared machine or pipeline within agreed bounds. Anyone who can
+edit the files, or run their own copy of CATE, can change them.
+
+---
+
 ## Profiles (`profiles.toml`)
 
 You can define reusable configurations:

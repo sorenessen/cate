@@ -18,7 +18,7 @@ import httpx
 import tomllib
 
 from .http_client import GuardedClient, send_request, without_secrets
-from .safety import RateLimiter, TargetGuard
+from .safety import RateLimiter, TargetGuard, blocked_by_limits
 from urllib.parse import quote_plus
 from tomllib import TOMLDecodeError
 
@@ -804,11 +804,17 @@ async def _run_flow_async(
                 if blocked_host:
                     ok = False
                     assertions["redirect_allowed_ok"] = False
-                    error_msg_parts.append(
-                        f"redirect to {blocked_host} was not followed because that host is not part of this run; "
-                        f"set follow_redirects = false to expect it, or add --allow-host {blocked_host} "
-                        "if you are authorized to test it"
-                    )
+                    if blocked_by_limits(blocked_host):
+                        error_msg_parts.append(
+                            f"redirect to {blocked_host} was not followed because that host is not in the "
+                            "allowed hosts of the limits file"
+                        )
+                    else:
+                        error_msg_parts.append(
+                            f"redirect to {blocked_host} was not followed because that host is not part of this run; "
+                            f"set follow_redirects = false to expect it, or add --allow-host {blocked_host} "
+                            "if you are authorized to test it"
+                        )
 
                 # Status assertion
                 if step.expect_status is not None:

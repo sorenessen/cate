@@ -6,7 +6,7 @@ import asyncio
 import math
 import time
 from ipaddress import ip_address
-from typing import Iterable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -61,10 +61,18 @@ def resolve_env(urls: Iterable[str], env: Optional[str], acknowledged: bool) -> 
     )
 
 
+def blocked_by_limits(host: str) -> bool:
+    """True if the safety limits file, not the run's own host list, keeps CATE from this host."""
+    return bool(host) and _host_ceiling is not None and not _host_ceiling(_canonical(host))
+
+
 class BlockedTarget(Exception):
     """CATE refused to send a request to a host that is not part of this run."""
 
     def __init__(self, host: str) -> None:
+        if blocked_by_limits(host):
+            super().__init__(f"{host} is not in the allowed hosts of the limits file, so nothing was sent to it.")
+            return
         super().__init__(
             f"{host or 'unknown host'} is not part of this run, so nothing was sent to it. "
             f"If you are authorized to test it, add --allow-host {host or 'HOST'}."
@@ -77,6 +85,16 @@ def _canonical(host: str) -> str:
         return httpx.URL(scheme="http", host=host).raw_host.decode("ascii").lower().rstrip(".")
     except Exception:
         return host.lower().rstrip(".")
+
+
+# Set from the safety ceilings for the length of a run. A host it rejects is never contacted,
+# even if the operator named it or the run is local-only.
+_host_ceiling: Optional[Callable[[str], bool]] = None
+
+
+def set_host_ceiling(check: Optional[Callable[[str], bool]]) -> None:
+    global _host_ceiling
+    _host_ceiling = check
 
 
 class TargetGuard:
@@ -104,7 +122,10 @@ class TargetGuard:
         return _canonical(url.host) in self.hosts
 
     def allows(self, url: httpx.URL) -> bool:
-        return self.is_named(url) or (self.local_only and is_local_host(_canonical(url.host)))
+        host = _canonical(url.host)
+        if _host_ceiling is not None and not _host_ceiling(host):
+            return False
+        return self.is_named(url) or (self.local_only and is_local_host(host))
 
 
 class RateLimiter:
