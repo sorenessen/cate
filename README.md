@@ -86,6 +86,7 @@ This writes `logs/verify/pass.report.html`, `pass.summary.md`, `pass.exit.pass.p
 - [Interactive Reports (HTML)](#interactive-reports-html)
 - [The app (`cate app`)](#the-app-cate-app)
 - [Job files (`cate run`)](#job-files-cate-run)
+- [Pull request checks (`cate ci` and the GitHub Action)](#pull-request-checks-cate-ci-and-the-github-action)
 - [Safety limits (`cate limits`)](#safety-limits-cate-limits)
 - [Profiles (`profiles.toml`)](#profiles-profilestoml)
 - [Output format (JSONL)](#output-format-jsonl)
@@ -265,6 +266,73 @@ cate run jobs/login.toml --dry-run --max-rps 5
   relative to where you run it.
 - **Some options must be typed** each time and cannot be saved: `--i-understand-prod` and
   `--dry-run`.
+
+---
+
+## Pull request checks (`cate ci` and the GitHub Action)
+
+The same job files can check every pull request. This workflow starts your app inside the pipeline,
+runs two jobs against it, and blocks the pull request if a release gate fails:
+
+```yaml
+# .github/workflows/security-check.yml
+name: security-check
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write      # for the summary comment
+
+jobs:
+  cate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./start-my-app.sh &      # your app, and wait until it answers
+      - uses: sorenessen/cate@main    # better: a full commit ID you have reviewed
+        with:
+          jobs: |
+            jobs/login.toml
+            jobs/search.toml
+```
+
+To make it block merging, add the job as a required check in the repository's branch rules.
+
+| Input | Default | What it does |
+|---|---|---|
+| `jobs` | required | Job files, one per line. Patterns such as `jobs/*.toml` work. |
+| `fail-on` | `high` | Gate for an `http-fuzz` job that sets no `fail_on` of its own. |
+| `comment` | `true` | Puts the summary on the pull request and updates it on each run. |
+| `results` | `cate-results` | Folder for the results. |
+| `artifact-name` | `cate-results` | Name of the saved results. Leave it empty to save nothing. |
+
+The summary is also on the workflow run's own page, so the check still works where the comment is not
+allowed, such as pull requests from forks.
+
+**Other pipelines.** The action is a thin wrapper around a command you can run anywhere:
+
+```bash
+cate ci jobs/login.toml "jobs/api-*.toml" --results cate-results
+```
+
+It writes `junit.xml`, which Jenkins, GitLab and others can read, `summary.md`, and a folder of reports
+for each job. It exits with 0 if every job passed, 3 if a job failed, and 1 if a job could not run. A
+job that was refused, a missing file, a pattern that matches nothing and a target that never answers all
+fail the check. A step-by-step job fails when any step fails.
+
+**Before you use it**
+
+- **Production is always refused.** Confirming a production target needs a person each time, so there is
+  no option for it here. Test a copy of your app started in the pipeline, or a test system with
+  `env = "dev"` or `"stage"` in the job file.
+- **A pull request can change the job files, the limits file and the workflow itself.** Require review for
+  those paths, for example with a `CODEOWNERS` file. Do not run this on `pull_request_target`, which
+  would give code from a fork your secrets.
+- **Results may be public.** In a public repository, anyone signed in to GitHub can download saved results.
+  CATE hides the secrets it recognizes, but the files hold text from the tested system.
+
+This repository tests its own action on every pull request, against the practice site in
+[`examples/ci`](examples/ci): one login that must pass and one that must fail.
 
 ---
 
