@@ -6,6 +6,7 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 ## Unreleased
 
 - **Added:** `cate app`, a local page for building, checking and running jobs. It saves ordinary job files and runs them through `cate run`, so every safety check still applies. It replaces the earlier UI helper in `ui/`.
+- Fixed: when `cate app` refuses a production target it says what to do next and always offers the authorization box, and Preview now respects that box.
 - **Added:** job files. `--save-job PATH` saves a command's settings, and `cate run PATH` runs them, with any options typed after the file winning. Secret header and variable values are saved as `${NAME}` and read from the environment.
 - **Added:** safety limits. `max_rps`, `max_concurrency`, `allowed_envs` and `allowed_hosts` in `$CATE_LIMITS`, `~/.config/cate/limits.toml` or `./cate-limits.toml` cannot be exceeded by any job, profile or option; the strictest value wins. `cate limits` shows them.
 - `scripts/verify.sh` now runs its check through a job file.

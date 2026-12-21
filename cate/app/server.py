@@ -333,6 +333,7 @@ class Run:
             "outcome": self.outcome() if done else "running",
             "lines": lines, "next": total,
             "files": self.files() if done else [],
+            "needs_prod_ok": done and self.returncode == 1 and _needs_prod_ok("\n".join(self.lines)),
         }
 
     def stop(self) -> None:
@@ -343,6 +344,11 @@ class Run:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+
+
+def _needs_prod_ok(output: str) -> bool:
+    """True if the run was refused because its target counts as production and nobody confirmed it."""
+    return any("Refusing to run" in line and "--i-understand-prod" in line for line in output.splitlines())
 
 
 def _interruptible() -> None:
@@ -428,7 +434,8 @@ class App:
         except subprocess.TimeoutExpired:
             return {"ok": False, "output": "The preview took too long and was stopped."}
         output = (done.stdout + done.stderr).strip()
-        return {"ok": done.returncode == 0 and "would be refused" not in output, "output": output}
+        return {"ok": done.returncode == 0 and "would be refused" not in output, "output": output,
+                "needs_prod_ok": _needs_prod_ok(output)}
 
     def start_run(self, name: str, prod_ok: bool) -> Run:
         path = self.ws.job_path(name)

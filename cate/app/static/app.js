@@ -195,6 +195,7 @@ function renderSteps() {
 
 function markDirty() {
   state.dirty = true;
+  clearProduction(); // a changed job needs a fresh confirmation
   updateSaveState();
   clearTimeout(state.checkTimer);
   state.checkTimer = setTimeout(runCheck, 350);
@@ -206,7 +207,20 @@ function updateSaveState() {
   $("unsavedNotice").hidden = !state.dirty;
   $("runBtn").disabled = state.dirty || !!(state.run && !state.run.done);
   $("previewBtn").disabled = state.dirty;
-  $("prodWrap").hidden = state.job.settings.env !== "prod";
+  $("prodWrap").hidden = !(state.needsProdOk || state.job.settings.env === "prod");
+}
+
+function clearProduction() {
+  state.needsProdOk = false;
+  $("prodOk").checked = false;
+  $("prodHelp").hidden = true;
+}
+
+// The run was refused, or would be, because the target counts as production.
+function showProductionHelp(needed) {
+  if (needed) state.needsProdOk = true;
+  $("prodHelp").hidden = !needed;
+  updateSaveState();
 }
 
 async function runCheck() {
@@ -255,7 +269,7 @@ async function save() {
       updateSaveState();
       await loadJobs();
     } else {
-      $("saveState").textContent = "Not saved: fix the problems below.";
+      $("saveState").textContent = "Not saved: fix the problems listed above.";
     }
   } catch (e) {
     $("saveState").textContent = e.message;
@@ -263,14 +277,14 @@ async function save() {
 }
 
 // ---------- run ----------
-function resetRun() {
+function resetRun({ keepProduction = false } = {}) {
   clearInterval(state.poll);
   state.poll = null;
   $("runLog").textContent = "";
   $("runFiles").replaceChildren();
   $("runStatus").hidden = true;
   $("stopBtn").hidden = true;
-  $("prodOk").checked = false;
+  if (!keepProduction) clearProduction();
   updateSaveState();
 }
 
@@ -290,6 +304,7 @@ function showRun(view) {
     if (atEnd) log.scrollTop = log.scrollHeight;
   }
   if (view.done) {
+    showProductionHelp(view.needs_prod_ok);
     const files = $("runFiles");
     files.replaceChildren();
     const sorted = [...view.files].sort((a, b) => (b.endsWith(".report.html") ? 1 : 0) - (a.endsWith(".report.html") ? 1 : 0));
@@ -303,7 +318,7 @@ function showRun(view) {
 }
 
 async function preview() {
-  resetRun();
+  resetRun({ keepProduction: true });
   $("runLog").textContent = "Checking…";
   try {
     const res = await api("POST", `/api/jobs/${encodeURIComponent(state.job.name)}/preview`, { i_understand_prod: $("prodOk").checked });
@@ -312,6 +327,7 @@ async function preview() {
     $("runBadge").textContent = res.ok ? "Preview: would run" : "Preview: would be refused";
     $("runBadge").className = `badge ${res.ok ? "passed" : "failed"}`;
     $("runElapsed").textContent = "Nothing was sent.";
+    showProductionHelp(res.needs_prod_ok);
   } catch (e) {
     $("runLog").textContent = e.message;
   }
@@ -319,7 +335,8 @@ async function preview() {
 
 async function startRun() {
   const prod = $("prodOk").checked;
-  resetRun();
+  resetRun({ keepProduction: true });
+  $("prodOk").checked = false; // confirmed for this run only
   try {
     let view = await api("POST", `/api/jobs/${encodeURIComponent(state.job.name)}/run`, { i_understand_prod: prod });
     showRun(view);
