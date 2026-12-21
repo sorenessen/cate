@@ -20,7 +20,7 @@ h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: 
 .limits { background: var(--panel2); border-bottom: 1px solid var(--line); padding: .8rem 1.2rem; font-size: .9rem; }
 .limits ul { margin: .3rem 0 0; padding-left: 1.2rem; }
 
-.layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 52px); }
+.layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); min-height: calc(100vh - 52px); }
 .side { border-right: 1px solid var(--line); padding: 1rem; background: var(--panel); }
 .side-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: .8rem; }
 .job-list { list-style: none; margin: 0; padding: 0; }
@@ -104,8 +104,28 @@ details.more summary { cursor: pointer; color: var(--muted); }
   overflow: auto; white-space: pre-wrap; word-break: break-word; margin-top: .6rem; }
 .log:empty { display: none; }
 
+.nav-item { width: 100%; text-align: left; background: none; border: 1px solid var(--line); color: var(--text); padding: .5rem .6rem;
+  border-radius: 8px; cursor: pointer; font: inherit; margin-bottom: 1.2rem; }
+.nav-item:hover { background: var(--panel2); }
+.nav-item[aria-current="true"] { background: var(--panel2); border-color: var(--accent); }
+.main:has(> #history:not([hidden])) { max-width: 1200px; }
+#history a { color: var(--accent); }
+.history-tools { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
+.history-tools label { display: flex; gap: .5rem; align-items: center; }
+.history-tools select { width: auto; }
+.grow { flex: 1; }
+.table-wrap { overflow-x: auto; }
+.steps td, .steps th { vertical-align: top; }
+.runs .badge, .runs td > a { white-space: nowrap; }
+.runs .target { color: var(--muted); max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.target-line, .facts td, .compare td { overflow-wrap: anywhere; }
+.facts th, .compare tbody th { font-weight: 500; color: var(--muted); width: 230px; }
+.compare td, .compare thead th { min-width: 180px; }
+.differs td { color: var(--warn); }
+.diff-tag { display: block; color: var(--warn); font-size: .78rem; }
+
 @media (max-width: 760px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
   .side { border-right: none; border-bottom: 1px solid var(--line); }
   .field { grid-template-columns: 1fr; }
   .field .help, .field .limit, .field .err { grid-column: 1; }

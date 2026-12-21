@@ -219,6 +219,107 @@ def test_production_refusal_is_flagged_so_the_page_can_offer_the_checkbox(cate_a
     assert res["ok"] is True and res["needs_prod_ok"] is False
 
 
+# -----------------------------
+# History
+# -----------------------------
+def restarted(ws):
+    """A second copy of the app on the same folder, as after closing and starting it again."""
+    server, _application = make_server(ws, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, httpx.Client(base_url=f"http://127.0.0.1:{server.server_address[1]}", timeout=30)
+
+
+def test_history_survives_a_restart(cate_app, app):  # noqa: F811
+    client, _app, ws = cate_app
+    fuzz_job(client, ws, app["url"], fail_on="high")
+    run_id = wait_done(client, client.post("/api/jobs/j/run", json={}).json()["id"])["id"]
+    server, later = restarted(ws)
+    try:
+        listed = later.get("/api/history").json()
+        assert listed["total"] == 1
+        run = listed["runs"][0]
+        assert (run["id"], run["job"], run["outcome"], run["requests"], run["errors"]) == (run_id, "j", "passed", 3, 0)
+        assert run["target"] == app["url"] + "/{payload}" and run["severity"] == "none"
+        detail = later.get(f"/api/history/{run_id}").json()
+        assert detail["status_counts"] == {"200": 3} and detail["same_test"] is True
+        assert detail["settings"]["wordlist"] == "w.txt" and "[CATE]" in detail["output"]
+        report = later.get(f"/api/runs/{run_id}/files/j.report.html")
+        assert report.status_code == 200 and report.headers["content-security-policy"].startswith("sandbox allow-scripts;")
+        assert later.get(f"/api/runs/{run_id}/files/..%2F..%2Fjobs%2Fj.toml").status_code == 404
+        # The page says when "run again" would not repeat the same test, and when it cannot.
+        fuzz_job(later, ws, app["url"], fail_on="low")
+        assert later.get(f"/api/history/{run_id}").json()["same_test"] is False
+        later.delete("/api/jobs/j")
+        assert later.get(f"/api/history/{run_id}").json()["same_test"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_history_explains_a_failed_gate_and_a_refused_run(cate_app, app):  # noqa: F811
+    client, _app, ws = cate_app
+    app["reply"]["/login"] = (401, {}, "no")
+    (ws / "w.txt").write_text("".join(f"p{i}\n" for i in range(25)))
+    save(client, "login", {"url": app["url"] + "/login", "method": "POST", "body_template": "p={payload}",
+                           "wordlist": "w.txt", "max_rps": 500, "mode": "auth-pressure", "fail_on": "high"})
+    gate = wait_done(client, client.post("/api/jobs/login/run", json={}).json()["id"])["id"]
+    detail = client.get(f"/api/history/{gate}").json()
+    assert detail["outcome"] == "failed the release gate" and detail["severity"] == "high"
+    assert "The login never slowed down or blocked repeated failures." in detail["findings"]
+    save(client, "p", {"url": "https://example.com/{payload}", "wordlist": "w.txt"})
+    refused = wait_done(client, client.post("/api/jobs/p/run", json={}).json()["id"])["id"]
+    detail = client.get(f"/api/history/{refused}").json()
+    assert detail["outcome"] == "did not run" and "Refusing to run" in detail["output"]
+    assert detail["severity"] is None and detail["requests"] is None
+
+
+def test_history_shows_a_run_in_progress(cate_app, app):  # noqa: F811
+    client, _app, ws = cate_app
+    fuzz_job(client, ws, app["url"], words=200, max_rps=2, concurrency=1)
+    run_id = client.post("/api/jobs/j/run", json={}).json()["id"]
+    run = client.get("/api/history").json()["runs"][0]
+    assert run["id"] == run_id and run["outcome"] == "running" and run["job"] == "j"
+    client.post(f"/api/runs/{run_id}/stop", json={})
+    wait_done(client, run_id)
+    assert client.get(f"/api/history/{run_id}").json()["outcome"] == "stopped"
+
+
+def test_flow_runs_are_listed_with_their_steps(cate_app, app):  # noqa: F811
+    client, _app, ws = cate_app
+    (ws / "flows.toml").write_text('[flows.f]\nsteps = ["a", "b"]\n[flows.f.a]\nurl = "{base}/a"\n[flows.f.b]\nurl = "{base}/b"\n')
+    assert save(client, "fl", {"flow": "f", "var": {"base": app["url"]}}, command="http-flow").json()["saved"]
+    wait_done(client, client.post("/api/jobs/fl/run", json={}).json()["id"])
+    run = client.get("/api/history").json()["runs"][0]
+    assert (run["command"], run["target"], run["requests"], run["errors"]) == ("http-flow", "f", 2, 0)
+
+
+def test_damaged_and_foreign_folders_do_not_break_history(cate_app):
+    client, _app, ws = cate_app
+    runs = ws / "runs"
+    contents = {
+        "20260101-000000-0001": {},  # the app closed before the run ended
+        "20260101-000000-0002": {"run.json": "{not json", "job.toml": "= ="},
+        "20260101-000000-0003": {"run.json": '{"job": "../x", "outcome": 5, "started": "x"}'},
+        "20260101-000000-0004": {"run.json": '{"job": "j", "outcome": "passed", "started": 1, "ended": NaN}',
+                                 "j.signals.json": '{"counts": [], "notes": "x", "latency": 3}'},
+        "20269999-999999-0005": {},  # not a real date
+        "notes": {"run.json": "{}"},
+    }
+    for name, files in contents.items():
+        (runs / name).mkdir()
+        for file, text in files.items():
+            (runs / name / file).write_text(text)
+    (runs / "20260101-000000-0006").symlink_to(ws / "jobs")
+    listed = client.get("/api/history").json()
+    assert [r["id"][-1] for r in listed["runs"]] == ["5", "4", "3", "2", "1"]
+    assert {r["id"][-1]: r["outcome"] for r in listed["runs"]}["1"] == "did not finish"
+    for run in listed["runs"]:
+        assert client.get(f"/api/history/{run['id']}").status_code == 200
+    for bad in ("notes", "..", "..%2Fjobs", "20260101-000000-0006", "20260101-000000-ffff"):
+        assert client.get(f"/api/history/{bad}").status_code == 404
+        assert client.get(f"/api/runs/{bad}/files/run.json").status_code == 404
+
+
 def test_a_missing_word_list_is_named(tmp_path, monkeypatch, capsys):
     from cate.cli import main
     monkeypatch.chdir(tmp_path)
