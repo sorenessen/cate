@@ -84,6 +84,7 @@ This writes `logs/verify/pass.report.html`, `pass.summary.md`, `pass.exit.pass.p
   - [Custom headers](#custom-headers)
   - [Rate limiting and error controls](#rate-limiting-and-error-controls)
 - [Interactive Reports (HTML)](#interactive-reports-html)
+- [The app (`cate app`)](#the-app-cate-app)
 - [Job files (`cate run`)](#job-files-cate-run)
 - [Safety limits (`cate limits`)](#safety-limits-cate-limits)
 - [Profiles (`profiles.toml`)](#profiles-profilestoml)
@@ -182,6 +183,37 @@ cate http-flow \
   ```
 
 ---
+## The app (`cate app`)
+
+`cate app` opens a page in your browser where you can build a test, check it and run it, with no
+commands to remember:
+
+```bash
+cd my-tests          # the folder that holds your word lists and flows.toml
+cate app             # opens http://127.0.0.1:8787/
+```
+
+- **Jobs** lists the job files in `jobs/`. **New job** starts one.
+- **Settings** has a labeled field for each option. Problems appear as you type, and a job
+  cannot be saved until they are fixed. A secret header or variable must be written as
+  `${NAME}`. The app saves the reference and never the secret.
+- For a step-by-step test, pick the flow and the app lists its steps. Steps are edited in
+  `flows.toml` for now.
+- **Run** has **Preview**, which shows what would be sent and sends nothing, and **Start run**.
+  The output appears as it runs, and the report and result files are linked when it finishes.
+  Each run is kept in `runs/`.
+
+The app saves ordinary job files, so a job made in the app runs the same way with `cate run`
+and in a build pipeline. Every run goes through `cate run`, so the production guard, the rate
+limits and your safety limits apply exactly as they do on the command line. A production target
+needs the production box ticked each time.
+
+The app only answers on `127.0.0.1` and only to its own page. It loads nothing from the internet.
+Options: `--dir PATH` (default: the current folder), `--port N` (default 8787), `--no-browser`.
+
+Not in this version: editing flow steps in the app, a run history page, and live charts. A run
+that is stopped keeps no results.
+
 ## Job files (`cate run`)
 
 A job file saves everything a test needs, so it can be run again the same way, by a person or a
@@ -643,7 +675,11 @@ cate/
   logging_utils.py
   profiles.py
   flows.py
+  jobs.py         # job files
+  ceilings.py     # safety limits
+  app/            # cate app: server.py and the page in static/
   tests/
+jobs/             # job files (cate app saves here)
 profiles.toml
 flows.toml
 logs/

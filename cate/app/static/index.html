@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CATE</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><span>CATE</span></div>
+    <div class="folder" id="folder" title="The folder this app reads and saves jobs in"></div>
+    <button class="chip" id="limitsBtn" type="button" aria-expanded="false" aria-controls="limitsPanel">Safety limits</button>
+  </header>
+  <section class="limits" id="limitsPanel" hidden aria-label="Safety limits"></section>
+
+  <div class="layout">
+    <nav class="side" aria-label="Jobs">
+      <div class="side-head">
+        <h2>Jobs</h2>
+        <button class="btn small" id="newJobBtn" type="button">New job</button>
+      </div>
+      <form class="new-job" id="newJobForm" hidden>
+        <label for="newJobName">Name</label>
+        <input id="newJobName" autocomplete="off" placeholder="login-check" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" required>
+        <div class="row">
+          <button class="btn small" type="submit">Create</button>
+          <button class="btn small ghost" type="button" id="newJobCancel">Cancel</button>
+        </div>
+        <p class="error" id="newJobError" role="alert"></p>
+      </form>
+      <ul class="job-list" id="jobList"></ul>
+      <p class="muted empty" id="noJobs" hidden>No jobs yet. Create one to start.</p>
+    </nav>
+
+    <main class="main" id="main">
+      <div class="welcome" id="welcome">
+        <h1>Build a test, check it, run it</h1>
+        <p>Choose a job on the left or create a new one. Jobs are saved as files in <code>jobs/</code>, so the
+          same test runs here, on the command line with <code>cate run</code>, and in a build pipeline.</p>
+      </div>
+
+      <div id="editor" hidden>
+        <div class="job-head">
+          <div>
+            <h1 id="jobTitle"></h1>
+            <input id="jobDesc" class="desc" placeholder="What this job checks (optional)" aria-label="Description">
+          </div>
+          <div class="row">
+            <button class="btn ghost small" id="copyBtn" type="button">Copy</button>
+            <button class="btn ghost small danger" id="deleteBtn" type="button">Delete</button>
+          </div>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button role="tab" id="tabSettings" aria-selected="true" aria-controls="panelSettings" type="button">Settings</button>
+          <button role="tab" id="tabRun" aria-selected="false" aria-controls="panelRun" type="button">Run</button>
+        </div>
+
+        <section id="panelSettings" role="tabpanel" aria-labelledby="tabSettings">
+          <fieldset class="kind">
+            <legend>Test type</legend>
+            <label><input type="radio" name="command" value="http-fuzz"> <strong>Try many values</strong>
+              <span class="muted">Send one request per word in a list, for example password guesses or hidden pages.</span></label>
+            <label><input type="radio" name="command" value="http-flow"> <strong>Step by step</strong>
+              <span class="muted">Run a saved sequence of requests, such as sign in, open a page, sign out.</span></label>
+          </fieldset>
+          <div id="fields"></div>
+          <div class="status-box" id="checkBox" aria-live="polite"></div>
+          <div class="save-bar">
+            <span class="muted" id="saveState"></span>
+            <button class="btn" id="saveBtn" type="button" disabled>Save</button>
+          </div>
+        </section>
+
+        <section id="panelRun" role="tabpanel" aria-labelledby="tabRun" hidden>
+          <p class="notice" id="unsavedNotice" hidden>Save your changes before running. Runs use the saved job file.</p>
+          <div class="run-controls">
+            <button class="btn ghost" id="previewBtn" type="button">Preview</button>
+            <button class="btn" id="runBtn" type="button">Start run</button>
+            <button class="btn danger" id="stopBtn" type="button" hidden>Stop</button>
+            <label class="prod" id="prodWrap" hidden><input type="checkbox" id="prodOk">
+              I am authorized to test this production system</label>
+          </div>
+          <p class="muted">Preview shows exactly what would be sent and where, without sending anything.</p>
+          <div class="run-status" id="runStatus" hidden>
+            <span class="badge" id="runBadge"></span>
+            <span id="runElapsed" class="muted"></span>
+          </div>
+          <ul class="files" id="runFiles"></ul>
+          <pre class="log" id="runLog" tabindex="0" aria-label="Run output"></pre>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
