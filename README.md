@@ -202,6 +202,10 @@ cate app             # opens http://127.0.0.1:8787/
 - **Run** has **Preview**, which shows what would be sent and sends nothing, and **Start run**.
   The output appears as it runs, and the report and result files are linked when it finishes.
   Each run is kept in `runs/`.
+- **Run history** lists past runs, including those from before the app was last started. Filter by
+  job or result, open a run to see what it found, its reports and the settings it used, or tick two
+  runs to compare them. **Run this job again** opens the job as it is now, and says so if its
+  settings have changed. To remove a run from the list, delete its folder in `runs/`.
 
 The app saves ordinary job files, so a job made in the app runs the same way with `cate run`
 and in a build pipeline. Every run goes through `cate run`, so the production guard, the rate
@@ -211,8 +215,9 @@ needs the production box ticked each time.
 The app only answers on `127.0.0.1` and only to its own page. It loads nothing from the internet.
 Options: `--dir PATH` (default: the current folder), `--port N` (default 8787), `--no-browser`.
 
-Not in this version: editing flow steps in the app, a run history page, and live charts. A run
-that is stopped keeps no results.
+Not in this version: editing flow steps in the app and live charts. A run that is stopped keeps
+what it printed but no results. History covers runs started in the app, not `cate run` typed on the
+command line.
 
 ## Job files (`cate run`)
 

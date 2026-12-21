@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import history
 from ..ceilings import CeilingsError, default_paths, load_ceilings
 from ..flows import lint_flows
 from ..jobs import (
@@ -297,8 +298,11 @@ class Run:
             with self.lock:
                 self.lines.append(line.rstrip("\n"))
         self.proc.wait()
-        self.ended = time.time()
-        self._save_record()
+        ended = time.time()
+        try:
+            self._save_record(ended)
+        finally:
+            self.ended = ended  # last, so a finished run always has its files
 
     @property
     def returncode(self) -> Optional[int]:
@@ -310,14 +314,15 @@ class Run:
             return "running"
         if self.stopped:
             return "stopped"
-        results = [f for f in self.files() if f != "job.toml"]
+        results = [f for f in self.files() if f not in history.NOT_RESULTS]
         return {0: "passed", 3: "failed the release gate"}.get(rc, "did not run" if rc == 1 and not results else "failed")
 
     def files(self) -> List[str]:
-        return sorted(p.name for p in self.folder.iterdir() if p.is_file() and p.name != "run.json")
+        return history.result_files(self.folder)
 
-    def _save_record(self) -> None:
-        record = {"id": self.id, "job": self.job, "started": self.started, "ended": self.ended,
+    def _save_record(self, ended: float) -> None:
+        (self.folder / history.OUTPUT_FILE).write_text("\n".join(self.lines) + "\n", encoding="utf-8")
+        record = {"id": self.id, "job": self.job, "started": self.started, "ended": ended,
                   "returncode": self.returncode, "outcome": self.outcome()}
         (self.folder / "run.json").write_text(json.dumps(record, indent=2))
 
@@ -461,6 +466,26 @@ class App:
             self.runs[run_id] = run
             return run
 
+    # ---- history ----
+    def _with_live(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        run = self.runs.get(item["id"])
+        if run is not None and run.ended is None:
+            item.update(job=run.job, started=run.started, elapsed=round(time.time() - run.started, 1), outcome="running")
+        return item
+
+    def list_history(self) -> Dict[str, Any]:
+        out = history.list_runs(self.ws.runs)
+        out["runs"] = [self._with_live(r) for r in out["runs"]]
+        return out
+
+    def get_history(self, folder: Path) -> Dict[str, Any]:
+        item = self._with_live(history.run_detail(folder))
+        item["settings"] = self.ws.to_page_paths(item["settings"])
+        job = item["job"] or ""
+        # Running again uses the job as it is now, so the page says if it has changed since.
+        item["same_test"] = history.same_test(folder, self.ws.job_path(job)) if NAME_RE.match(job) else None
+        return item
+
     def limits(self) -> Dict[str, Any]:
         try:
             # The same files a run reads: runs start in the app's folder.
@@ -494,7 +519,8 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'se
        "frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 FILE_TYPES = {".html": "text/html; charset=utf-8", ".md": "text/plain; charset=utf-8", ".json": "application/json",
-              ".jsonl": "text/plain; charset=utf-8", ".png": "image/png", ".toml": "text/plain; charset=utf-8", ".zip": "application/zip"}
+              ".jsonl": "text/plain; charset=utf-8", ".png": "image/png", ".toml": "text/plain; charset=utf-8",
+              ".txt": "text/plain; charset=utf-8", ".zip": "application/zip"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -611,6 +637,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(app.preview(p[1], bool(body.get("i_understand_prod"))))
                 if p[2] == "run":
                     return self._json(app.start_run(p[1], bool(body.get("i_understand_prod"))).view())
+            if method == "GET" and p == ["history"]:
+                return self._json(app.list_history())
+            if method == "GET" and (len(p) == 2 and p[0] == "history" or len(p) == 4 and p[0] == "runs" and p[2] == "files"):
+                # Read from the run's folder, so runs from before the app was started work too.
+                folder = history.run_folder(app.ws.runs, p[1])
+                if folder is None:
+                    return self._error(404, "Unknown run.")
+                return self._json(app.get_history(folder)) if p[0] == "history" else self._run_file(folder, p[3])
             if len(p) >= 2 and p[0] == "runs":
                 run = app.runs.get(p[1])
                 if run is None:
@@ -620,8 +654,6 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and p[2:] == ["stop"]:
                     run.stop()
                     return self._json(run.view())
-                if method == "GET" and len(p) == 4 and p[2] == "files":
-                    return self._run_file(run, p[3])
             return self._error(404, "Not found.")
         except JobError as e:
             return self._error(400, str(e))
@@ -634,9 +666,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "Not found.")
         self._send(200, path.read_bytes(), STATIC_TYPES[path.suffix], {"Content-Security-Policy": CSP})
 
-    def _run_file(self, run: Run, name: str) -> None:
-        path = run.folder / name
-        if "/" in name or name.startswith(".") or path.resolve().parent != run.folder.resolve() or not path.is_file():
+    def _run_file(self, folder: Path, name: str) -> None:
+        path = folder / name
+        if "/" in name or name.startswith(".") or path.resolve().parent != folder.resolve() or not path.is_file():
             return self._error(404, "Not found.")
         ctype = FILE_TYPES.get(path.suffix, "application/octet-stream")
         # Files hold text from the tested system, so they open sandboxed: no network and no access to

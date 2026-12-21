@@ -16,7 +16,8 @@
   <section class="limits" id="limitsPanel" hidden aria-label="Safety limits"></section>
 
   <div class="layout">
-    <nav class="side" aria-label="Jobs">
+    <nav class="side" aria-label="Jobs and run history">
+      <button class="nav-item" id="historyBtn" type="button" aria-current="false">Run history</button>
       <div class="side-head">
         <h2>Jobs</h2>
         <button class="btn small" id="newJobBtn" type="button">New job</button>
@@ -40,6 +41,22 @@
         <p>Choose a job on the left or create a new one. Jobs are saved as files in <code>jobs/</code>, so the
           same test runs here, on the command line with <code>cate run</code>, and in a build pipeline.</p>
       </div>
+
+      <section id="history" hidden aria-labelledby="historyTitle">
+        <h1 id="historyTitle">Run history</h1>
+        <p class="muted" id="historyIntro">Every run started in this app, newest first. Results are kept in <code>runs/</code>.</p>
+        <p class="error" id="historyError" role="alert"></p>
+        <div id="historyList">
+          <div class="history-tools">
+            <label>Job <select id="historyJob"></select></label>
+            <label>Result <select id="historyOutcome"></select></label>
+            <span class="muted grow" id="historyCount" aria-live="polite"></span>
+            <button class="btn small" id="compareBtn" type="button" disabled>Compare</button>
+          </div>
+          <div class="table-wrap" id="historyRows"></div>
+        </div>
+        <div id="historyDetail" hidden></div>
+      </section>
 
       <div id="editor" hidden>
         <div class="job-head">
