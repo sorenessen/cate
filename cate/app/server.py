@@ -314,8 +314,7 @@ class Run:
             return "running"
         if self.stopped:
             return "stopped"
-        results = [f for f in self.files() if f not in history.NOT_RESULTS]
-        return {0: "passed", 3: "failed the release gate"}.get(rc, "did not run" if rc == 1 and not results else "failed")
+        return history.outcome_of(rc, self.folder)
 
     def files(self) -> List[str]:
         return history.result_files(self.folder)

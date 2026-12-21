@@ -1,0 +1,46 @@
+# Tests the CATE action in this repository against a practice site that runs inside the pipeline.
+# Nothing outside the runner is tested.
+name: cate-action
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write   # for the summary comment
+
+jobs:
+  practice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the practice site
+        run: |
+          python3 examples/ci/practice_site.py > practice-site.log 2>&1 &
+          for _ in $(seq 20); do curl -fs http://127.0.0.1:8900/ && exit 0; sleep 0.5; done
+          cat practice-site.log; exit 1
+
+      - name: A login that blocks guessing must pass
+        uses: ./
+        with:
+          jobs: examples/ci/jobs/safe-login.toml
+
+      - name: A login that never blocks guessing must fail
+        id: weak
+        continue-on-error: true
+        uses: ./
+        with:
+          jobs: examples/ci/jobs/weak-login.toml
+          results: cate-results-weak
+          artifact-name: cate-results-weak
+          comment: "false"
+
+      - name: Check that it failed, and for the right reason
+        env:
+          OUTCOME: ${{ steps.weak.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          grep -q 'Failed the release gate, severity high' cate-results-weak/junit.xml

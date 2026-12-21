@@ -461,6 +461,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("job", help="Path to the job file (.toml).")
     run_parser.add_argument("extra", nargs=argparse.REMAINDER, help="Options for the job's command, typed after the file.")
 
+    ci_parser = subparsers.add_parser(
+        "ci",
+        help="Run job files as a check in a build pipeline",
+        description="Run one or more job files and write junit.xml and summary.md. Exits with 0 if every job passed, "
+        "3 if one failed, and 1 if one could not run. Production targets are always refused.",
+    )
+    ci_parser.add_argument("jobs", nargs="+", help='Job files, or patterns in quotes such as "jobs/*.toml".')
+    ci_parser.add_argument("--results", default="cate-results", help="Folder for the results. Default: cate-results.")
+    ci_parser.add_argument("--fail-on", choices=["low", "medium", "high"], default="high",
+                           help="Severity that fails an http-fuzz job that sets no fail_on of its own. Default: high.")
+    ci_parser.add_argument("--github-comment", action="store_true", help="Put the summary on the pull request (used by the GitHub Action).")
+
     # -----------------------------
     # limits (safety ceilings)
     # -----------------------------
@@ -1236,6 +1248,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .app.server import serve
 
         return serve(Path(args.dir), args.port, open_browser=not args.no_browser)
+
+    if args.command == "ci":
+        from .ci import run_ci
+
+        return run_ci(args.jobs, Path(args.results), args.fail_on, args.github_comment)
 
     if args.command == "limits":
         try:

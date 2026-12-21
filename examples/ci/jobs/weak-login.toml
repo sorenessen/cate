@@ -1,0 +1,14 @@
+# CATE job file. Start ../practice_site.py first, then run: cate run examples/ci/jobs/weak-login.toml
+
+[job]
+command = "http-fuzz"
+description = "A login that never blocks repeated guesses, so this check fails"
+
+[settings]
+url = "http://127.0.0.1:8900/login"
+method = "POST"
+body_template = "username=analyst&password={payload}"
+wordlist = "../passwords.txt"
+max_rps = 10
+mode = "auth-pressure"
+fail_on = "high"

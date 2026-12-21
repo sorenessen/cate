@@ -1,0 +1,69 @@
+name: CATE
+description: Run CATE job files as a check, fail it when a release gate fails, and put a summary on the pull request.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  jobs:
+    description: Job files to run, one per line. Patterns such as jobs/*.toml work.
+    required: true
+  fail-on:
+    description: Severity (low, medium or high) that fails an http-fuzz job that sets no fail_on of its own.
+    default: high
+  comment:
+    description: Put the summary on the pull request. The workflow needs "pull-requests write" permission.
+    default: "true"
+  results:
+    description: Folder for the results, relative to the workspace.
+    default: cate-results
+  artifact-name:
+    description: Name for the saved results. Leave empty to save nothing. In a public repository anyone signed in to GitHub can download them.
+    default: cate-results
+  token:
+    description: Token used only to write the pull request comment.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - id: python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+        update-environment: false   # leave the project's own Python alone
+
+    - name: Install CATE
+      shell: bash
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        SOURCE: ${{ github.action_path }}
+      run: '"$PY" -m pip install --quiet --disable-pip-version-check --upgrade --target "$RUNNER_TEMP/cate-action" "$SOURCE"'
+
+    # Inputs arrive as environment variables, never pasted into the script, so their text cannot run as code.
+    - name: Run CATE
+      shell: bash
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        PYTHONSAFEPATH: "1"   # do not import modules from the checked-out project
+        JOBS: ${{ inputs.jobs }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        RESULTS: ${{ inputs.results }}
+        COMMENT: ${{ inputs.comment }}
+        CATE_COMMENT_TOKEN: ${{ inputs.comment == 'true' && inputs.token || '' }}
+      run: |
+        export PYTHONPATH="$RUNNER_TEMP/cate-action"
+        args=(--results "$RESULTS" --fail-on "$FAIL_ON")
+        if [[ "$COMMENT" == "true" ]]; then args+=(--github-comment); fi
+        jobs=()
+        while read -r line; do
+          if [[ -n "$line" ]]; then jobs+=("$line"); fi
+        done <<< "$JOBS"
+        "$PY" -m cate.cli ci "${args[@]}" -- "${jobs[@]}"
+
+    - name: Save the results
+      if: ${{ always() && inputs.artifact-name != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.results }}

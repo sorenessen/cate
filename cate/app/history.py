@@ -18,6 +18,7 @@ MAX_LISTED = 500
 OUTPUT_FILE = "output.txt"  # what the run printed; CATE has already hidden recognized secrets
 NOT_RESULTS = {"run.json", "job.toml", OUTPUT_FILE}
 UNFINISHED = "did not finish"
+DID_NOT_RUN = "did not run"
 
 # Plain wording for the finding codes in signals.json. A code not listed here is shown as it is.
 FINDINGS = {
@@ -40,6 +41,14 @@ def run_folder(runs: Path, run_id: str) -> Optional[Path]:
 
 def result_files(folder: Path) -> List[str]:
     return sorted(p.name for p in folder.iterdir() if p.is_file() and p.name != "run.json")
+
+
+def outcome_of(returncode: int, folder: Path) -> str:
+    """What a finished `cate run` amounted to."""
+    if returncode in (0, 3):
+        return "passed" if returncode == 0 else "failed the release gate"
+    # Refused or could not start: it left no results. A flow with failing steps also ends with 1, but has them.
+    return "failed" if any(f not in NOT_RESULTS for f in result_files(folder)) else DID_NOT_RUN
 
 
 def list_runs(runs: Path) -> Dict[str, Any]:
