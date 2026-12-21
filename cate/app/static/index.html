@@ -88,6 +88,13 @@
             <span class="badge" id="runBadge"></span>
             <span id="runElapsed" class="muted"></span>
           </div>
+          <div class="notice" id="prodHelp" role="status" hidden>
+            <strong>CATE treats this target as a live system, so it needs your say-so.</strong>
+            <ul>
+              <li>If it is a test system you are allowed to test, open Settings, set Environment to dev or stage, and save.</li>
+              <li>If it is a live system and you have permission to test it, tick "I am authorized to test this production system" above, then start the run.</li>
+            </ul>
+          </div>
           <ul class="files" id="runFiles"></ul>
           <pre class="log" id="runLog" tabindex="0" aria-label="Run output"></pre>
         </section>

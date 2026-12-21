@@ -204,6 +204,21 @@ def test_production_needs_the_checkbox_each_run(cate_app, monkeypatch):
     assert client.post("/api/jobs/p/preview", json={"i_understand_prod": True}).json()["ok"] is True
 
 
+@pytest.mark.parametrize("env", [None, "prod"])
+def test_production_refusal_is_flagged_so_the_page_can_offer_the_checkbox(cate_app, env):
+    client, _app, ws = cate_app
+    (ws / "w.txt").write_text("a\n")
+    settings = {"url": "https://example.com/{payload}", "wordlist": "w.txt", **({"env": env} if env else {})}
+    save(client, "p", settings)
+    assert client.post("/api/jobs/p/preview", json={}).json()["needs_prod_ok"] is True
+    done = wait_done(client, client.post("/api/jobs/p/run", json={}).json()["id"])
+    assert done["outcome"] == "did not run" and done["needs_prod_ok"] is True
+    assert client.post("/api/jobs/p/preview", json={"i_understand_prod": True}).json()["needs_prod_ok"] is False
+    save(client, "p", {**settings, "env": "stage"})
+    res = client.post("/api/jobs/p/preview", json={}).json()
+    assert res["ok"] is True and res["needs_prod_ok"] is False
+
+
 def test_a_missing_word_list_is_named(tmp_path, monkeypatch, capsys):
     from cate.cli import main
     monkeypatch.chdir(tmp_path)
