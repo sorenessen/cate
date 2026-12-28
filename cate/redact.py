@@ -60,6 +60,33 @@ _USERINFO = re.compile(r"(\b[a-z][a-z0-9+.\-]{0,20}://)[^/\s?#@\"'<>]{1,500}@", 
 _TEMPLATE = re.compile(r"\{[^{}]*\}")
 
 
+def placeholder_is_secret(
+    placeholder: str,
+    body_template: Optional[str],
+    url: Optional[str],
+    headers: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """True when a fuzz placeholder lands in a secret position, so each payload is a secret.
+
+    A payload substituted into password=..., "token": ..., or an Authorization header is a
+    credential, not evidence, and must be hidden in output like any other secret. Fuzzing a
+    path, a username or a query that is not a secret leaves the payload visible as before.
+    """
+    if not placeholder:
+        return False
+    for name, value in (headers or {}).items():
+        if is_secret_name(name) and placeholder in str(value):
+            return True
+    for template in (body_template, url):
+        if not template:
+            continue
+        for rule in _TEXT_RULES:
+            for m in rule.finditer(template):
+                if is_secret_name(m.group("name")) and placeholder in m.group("value"):
+                    return True
+    return False
+
+
 def printable(value: Any) -> Any:
     """Show control characters as \\x1b, so that text from the target cannot drive a terminal or break a line."""
     if not isinstance(value, str):

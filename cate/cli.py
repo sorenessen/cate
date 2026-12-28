@@ -30,7 +30,7 @@ from .logging_utils import (
 from .jobs import JobError, job_argv, save_job, split_run_args
 from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
-from .redact import Redactor, is_secret_name, printable, redact_flow_results
+from .redact import HIDDEN, Redactor, is_secret_name, placeholder_is_secret, printable, redact_flow_results
 from .reporting import write_report_md
 from .safety import BlockedTarget, TargetGuard, blocked_by_limits, host_of, is_local_target, resolve_env, set_host_ceiling
 from .signals import finalize_signals, login_is_unthrottled
@@ -1121,10 +1121,21 @@ def run_http_fuzz(
 
     async def _run() -> int:
         results = await run_job(config)
-        # From here on only redacted values are printed or written. Payloads stay: they are the evidence.
+        # From here on only redacted values are printed or written. Payloads are evidence and
+        # normally kept, but when the placeholder lands in a secret field (password=...,
+        # Authorization: ...) each payload is a credential: learn it so it is scrubbed everywhere,
+        # and replace the stored payload with [hidden].
+        payload_secret = placeholder_is_secret(
+            config.placeholder, config.body_template, config.target.url, config.target.headers
+        )
+        if payload_secret:
+            for r in results:
+                redactor.learn(r.payload)
         for r in results:
             r.effective_url = redactor.text(r.effective_url)
             r.error = printable(redactor.text(r.error))
+            if payload_secret:
+                r.payload = HIDDEN
         target.url = redactor.text(target.url)
         blocked = Counter(r.blocked_redirect for r in results if r.blocked_redirect)
         for host, n in blocked.most_common():
