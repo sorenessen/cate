@@ -255,6 +255,31 @@ def _build_executive_summary(
             "confidence": confidence,
         }
 
+    # sign-in specifics
+    if kind == "sign-in":
+        sig = signals or {}
+        headline = str(_first_nonempty(sig.get("headline"), "Sign-in test complete."))
+        counts = sig.get("counts") or {}
+        if isinstance(counts, dict):
+            if counts.get("accounts_opened") is not None:
+                key_findings.append(f"Test accounts opened: `{counts.get('accounts_opened')}`.")
+            if counts.get("attempts") is not None:
+                key_findings.append(f"Guesses sent: `{counts.get('attempts')}`.")
+        if sig.get("blocked_at") is not None:
+            key_findings.append(f"Blocking started at guess `{sig.get('blocked_at')}`.")
+        if notes and notes_s != "none":
+            key_findings.append(f"Signals notes: `{notes_s}`.")
+        verdict = sig.get("verdict")
+        if verdict == "fail":
+            rec_actions.append("Limit repeated failed sign-ins per account and per client (answer 429 with Retry-After), then rerun this test.")
+        confidence = "high" if verdict in ("pass", "fail") else "low"
+        return {
+            "headline": headline,
+            "key_findings": key_findings,
+            "recommended_actions": rec_actions,
+            "confidence": confidence,
+        }
+
     # default
     headline = "Report generated."
     confidence = "medium"

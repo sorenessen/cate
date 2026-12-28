@@ -32,8 +32,9 @@ from .models import JobConfig, Target
 from .profiles import ProfileNotFound, load_profile
 from .redact import Redactor, is_secret_name, printable, redact_flow_results
 from .reporting import write_report_md
-from .safety import BlockedTarget, TargetGuard, blocked_by_limits, host_of, resolve_env, set_host_ceiling
+from .safety import BlockedTarget, TargetGuard, blocked_by_limits, host_of, is_local_target, resolve_env, set_host_ceiling
 from .signals import finalize_signals, login_is_unthrottled
+from . import signin
 
 # -----------------------------
 # Simple ANSI color helpers
@@ -450,6 +451,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # -----------------------------
+    # sign-in
+    # -----------------------------
+    signin_parser = subparsers.add_parser(
+        "sign-in",
+        help="Test whether a login lets a password-guessing attack in before it blocks the attack",
+        description="Guess passwords against a login with test accounts whose correct passwords CATE knows, and say "
+        "whether any account was opened and whether the login blocked the guessing in time. Local targets only.",
+    )
+    signin_parser.add_argument("--url", required=False, default=None, help="The login address. Use {username} and {password} if they go in the URL.")
+    signin_parser.add_argument("--method", default="POST", help="HTTP method for the login. Default: POST.")
+    signin_parser.add_argument("--body-template", default="username={username}&password={password}",
+                               help="What to send. Use {username} and {password}. Default: username={username}&password={password}.")
+    signin_parser.add_argument("--accounts", default=None, help="A CSV of test accounts: name,password,role (role is 'target' or 'real-person').")
+    signin_parser.add_argument("--passwords", default=None, help="The guess list: one password per line.")
+    signin_parser.add_argument("--success-when", default=None, help="How a successful sign-in looks, e.g. 'status 200', 'redirect to /home', 'text Welcome'.")
+    signin_parser.add_argument("--wrong-when", default=None, help="How a wrong password looks, e.g. 'status 401'.")
+    signin_parser.add_argument("--blocked-when", default=None, help="How a block looks, e.g. 'status 429' or 'status 423'.")
+    signin_parser.add_argument("--max-opened", type=int, default=0, help="How many test accounts may be opened before the test fails. Default: 0.")
+    signin_parser.add_argument("--max-rps", type=float, default=5.0, help="Maximum requests per second. Default: 5.0.")
+    signin_parser.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout in seconds. Default: 10.")
+    signin_parser.add_argument("--header", action="append", default=None, help='An HTTP header, repeatable. Example: --header "X-Env: dev". Write secrets as ${NAME}.')
+    signin_parser.add_argument("--allow-host", action="append", default=None, metavar="HOST",
+                               help="Also allow requests to this host, for example one the login redirects to. Local hosts only.")
+    signin_parser.add_argument("--env", type=str, default=None, choices=["dev", "stage"], help="Environment label. Production targets are always refused.")
+    signin_parser.add_argument("--output", type=str, default=None, help="Where to write the results, report and signals (prefix or .jsonl path).")
+    signin_parser.add_argument("--dry-run", action="store_true", help="Show what would be sent, but send nothing.")
+    signin_parser.add_argument("--save-job", metavar="PATH", default=None, help="Also save these settings as a job file at PATH. Passwords in files are not copied.")
+
+    # -----------------------------
     # run (a saved job file)
     # -----------------------------
     run_parser = subparsers.add_parser(
@@ -853,6 +883,140 @@ def limit_problem(max_rps: Any, concurrency: Any = 1) -> Optional[str]:
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
         return f"--concurrency must be a whole number of 1 or more, got {concurrency}."
     return None
+
+
+# -----------------------------
+# sign-in runner
+# -----------------------------
+def write_sign_in_summaries(output: str, config: "signin.SignInConfig", result: "signin.SignInResult",
+                            env: Optional[str], command: Optional[str]) -> None:
+    """Write the sibling artifacts for a sign-in run. None of them ever holds a password."""
+    out = Path(output)
+    jsonl_path = out if out.suffix.lower() == ".jsonl" else Path(f"{output}.jsonl")
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with jsonl_path.open("w", encoding="utf-8") as f:
+        for row in signin.attempt_rows(result):
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    summary = signin.build_summary(config, result, env=env)
+    signals = signin.build_signals(result)
+
+    json_path = jsonl_path.with_suffix(".summary.json")
+    json_path.write_text(json.dumps(summary, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    jsonl_path.with_suffix(".summary.md").write_text(_render_sign_in_summary_md(summary), encoding="utf-8")
+
+    signals_json_path = write_signals_json(signals, str(jsonl_path))
+    signals_md_path = write_signals_md(signals, str(jsonl_path))
+
+    try:
+        write_report_md(output_prefix=str(jsonl_path), env=env, kind="sign-in",
+                        summary_json_path=str(json_path), summary_md_path=str(jsonl_path.with_suffix(".summary.md")),
+                        signals_json_path=signals_json_path, signals_md_path=signals_md_path)
+        from .reporting import write_report_html
+        write_report_html(output_prefix=str(jsonl_path), env=env, kind="sign-in",
+                          summary_json_path=str(json_path), summary_md_path=str(jsonl_path.with_suffix(".summary.md")),
+                          signals_json_path=signals_json_path, signals_md_path=signals_md_path, jsonl_path=str(jsonl_path))
+    except Exception as exc:  # noqa: BLE001
+        print(_color(f"[CATE] Failed to write report: {exc}", _FG_YELLOW))
+
+    try:
+        write_evidence_manifest(output_prefix=str(jsonl_path), kind="sign-in", env=env, command=command,
+                                version=__version__, extra={"verdict": result.verdict, "accounts_opened": len(result.opened),
+                                                            "target_url": config.url, "method": config.method})
+    except Exception as exc:  # noqa: BLE001
+        print(_color(f"[CATE] Failed to write evidence manifest: {exc}", _FG_YELLOW))
+
+
+def _render_sign_in_summary_md(summary: Dict[str, Any]) -> str:
+    verdict = str(summary.get("verdict", "")).upper()
+    icon = {"PASS": "✅", "FAIL": "❌", "INCONCLUSIVE": "⚠️"}.get(verdict, "")
+    lines = [f"# {icon} Sign-in test: {verdict}", "", summary.get("headline", ""), "", "## What was tested", "",
+             "| Field | Value |", "|---|---|",
+             f"| Target | `{summary.get('target', {}).get('method')} {summary.get('target', {}).get('url')}` |",
+             f"| Test accounts | {summary.get('targets')} target(s), {len(summary.get('accounts', []))} in all |",
+             f"| Guesses per account | {summary.get('guesses')} |",
+             f"| Accounts opened | {summary.get('accounts_opened')} (limit {summary.get('max_opened')}) |",
+             f"| Blocking started at guess | {summary.get('blocked_at') if summary.get('blocked_at') is not None else 'never'} |",
+             f"| Answers matching no rule | {summary.get('unknown')} |", ""]
+    rules = summary.get("rules", {})
+    lines += ["## Rules", "", f"- Success: `{rules.get('success')}`", f"- Wrong password: `{rules.get('wrong')}`",
+              f"- Blocked: `{rules.get('blocked')}`", "", "---", "_Report generated by CATE. No password appears in this file._", ""]
+    return "\n".join(lines)
+
+
+def run_sign_in(args: argparse.Namespace, ceilings: Optional[Ceilings] = None) -> int:
+    problem = limit_problem(args.max_rps)
+    if problem:
+        print(_color(f"[CATE] {problem}", _FG_RED))
+        return 1
+
+    missing = [name for name, val in (("--url", args.url), ("--accounts", args.accounts), ("--passwords", args.passwords),
+                                      ("--success-when", args.success_when), ("--wrong-when", args.wrong_when),
+                                      ("--blocked-when", args.blocked_when)) if not val]
+    if missing:
+        print(_color(f"[CATE] sign-in needs {', '.join(missing)}.", _FG_RED))
+        return 1
+
+    redactor = Redactor()
+    headers = parse_headers(args.header)
+    redactor.learn_headers(headers)
+    allow_hosts = parse_hosts(args.allow_host)
+
+    # Local targets only: unlike http-fuzz there is no production path and no override.
+    targets = [args.url.replace("{username}", "u").replace("{password}", "p"), *(f"http://{h}/" for h in allow_hosts)]
+    non_local = [host_of(t) or t for t in targets if not is_local_target(t)]
+    if non_local:
+        print(_color(f"[CATE] sign-in only runs against this machine or a private network. {non_local[0]} is not local, so nothing was sent.", _FG_RED))
+        return 1
+    env, _refusal = resolve_env(targets, args.env, False)  # local -> dev; a public target was already refused above
+    over = ceiling_problem(ceilings or Ceilings(), env, args.max_rps, 1, targets[:1], allow_hosts)
+    if over:
+        if not args.dry_run:
+            print(_color(f"[CATE] {redactor.text(over)} Aborting.", _FG_RED))
+            return 1
+        print(_color(f"[CATE] This run would be refused: {redactor.text(over)}", _FG_YELLOW))
+
+    try:
+        accounts = signin.load_accounts(Path(args.accounts))
+        guesses = signin.load_guesses(Path(args.passwords))
+        success = signin.parse_matcher(args.success_when, "--success-when")
+        wrong = signin.parse_matcher(args.wrong_when, "--wrong-when")
+        blocked = signin.parse_matcher(args.blocked_when, "--blocked-when")
+    except signin.SignInError as e:
+        print(_color(f"[CATE] {e}", _FG_RED))
+        return 1
+
+    config = signin.SignInConfig(
+        url=args.url, method=args.method, body_template=args.body_template, accounts=accounts, guesses=guesses,
+        success=success, wrong=wrong, blocked=blocked, max_opened=args.max_opened, max_rps=args.max_rps,
+        timeout=args.timeout, headers=headers or None, allow_hosts=tuple(allow_hosts),
+    )
+
+    n_targets = sum(1 for a in accounts if a.role == "target")
+    if args.dry_run:
+        print(_color("[CATE] DRY RUN — no requests will be sent.", _FG_MAGENTA))
+        print(_color(f"[CATE] Environment: {env}", _FG_CYAN))
+        print(_color(f"[CATE] Target: {args.method.upper()} {redactor.text(args.url)}", _FG_CYAN))
+        print(_color(f"[CATE] {n_targets} target account(s), {len(guesses)} guess(es) each, max_rps={args.max_rps}.", _FG_CYAN))
+        print(_color(f"[CATE] Rules — success: {success.describe()!r}; wrong: {wrong.describe()!r}; blocked: {blocked.describe()!r}.", _FG_CYAN))
+        print(_color(f"[CATE] A test fails if more than {args.max_opened} account(s) are opened.", _FG_CYAN))
+        return 0
+
+    print(_color(f"[CATE] Environment: {env}", _FG_CYAN))
+    print(_color(f"[CATE] Signing-in test: {n_targets} target account(s), up to {len(guesses)} guesses each, max_rps={args.max_rps}.", _FG_CYAN))
+
+    result = signin.run_sign_in(config)
+
+    color = {"pass": _FG_GREEN, "fail": _FG_RED, "inconclusive": _FG_YELLOW}[result.verdict]
+    print(_color(f"[CATE] Sign-in verdict: {result.verdict.upper()} — {result.headline}", color))
+
+    if args.output:
+        write_sign_in_summaries(args.output, config, result, env=env, command=redactor.command(sys.argv))
+        prefix = args.output[:-6] if args.output.lower().endswith(".jsonl") else args.output
+        print(_color(f"[CATE] Results, report and signals written next to {prefix}.*", _FG_GREEN))
+
+    return result.exit_code
 
 
 # -----------------------------
@@ -1292,6 +1456,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def _run_command(args: argparse.Namespace, ceilings: Ceilings) -> int:
+    # sign-in
+    if args.command == "sign-in":
+        return run_sign_in(args, ceilings)
+
     # http-fuzz
     if args.command == "http-fuzz":
         cfg = build_effective_config(args)

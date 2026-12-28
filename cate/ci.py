@@ -115,6 +115,8 @@ def run_one(path: Path, name: str, folder: Path, fail_on: str) -> Dict[str, Any]
             gate = own or fail_on
             if not own:  # without a gate the run could never fail the check
                 args += ["--fail-on", fail_on]
+        elif command == "sign-in":
+            gate = "built-in"  # the sign-in verdict decides; there is no severity gate to set
     except JobError:
         pass  # `cate run` explains what is wrong, and the job counts as not run
     args += ["--output", str(folder / (name if command == "http-flow" else f"{name}.jsonl"))]
