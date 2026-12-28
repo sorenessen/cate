@@ -302,6 +302,52 @@ def test_fuzz_files_hide_header_values(app, tmp_path, monkeypatch):
     assert "guess1" in (tmp_path / "out" / "r.jsonl").read_text()
 
 
+# ---- password-spray payloads are secrets, not evidence ----
+SPRAY_PWS = ["super-secret-pw-77", "hunter2-aaa", "letmein-9999"]
+
+
+def test_fuzz_password_payloads_never_reach_any_output_file(app, tmp_path, monkeypatch, capsys):
+    """Fuzzing pass={payload} sprays passwords: none may appear in any file, and the stored payload is hidden."""
+    wl = flow_file(tmp_path, "\n".join(SPRAY_PWS) + "\n", "pw.txt")
+    argv = ["http-fuzz", "--url", app["url"] + "/login", "--method", "POST",
+            "--body-template", "username=admin&password={payload}",
+            "--wordlist", str(wl), "--max-rps", "500",
+            "--output", str(tmp_path / "out" / "r.jsonl"), "--bundle"]
+    monkeypatch.setattr(sys, "argv", ["cate", *argv])
+    assert main(argv) == 0
+    files = [p for p in (tmp_path / "out").iterdir() if p.suffix != ".zip"]
+    assert len(files) >= 5  # jsonl, summary.json/.md, signals.json/.md, report.md/.html, manifest
+    for text in [capsys.readouterr().out, *(p.read_text() for p in files)]:
+        assert [pw for pw in SPRAY_PWS if pw in text] == []
+    rows = [json.loads(x) for x in (tmp_path / "out" / "r.jsonl").read_text().splitlines()]
+    assert len(rows) == len(SPRAY_PWS)
+    assert {r["payload"] for r in rows} == {"[hidden]"}
+
+
+def test_non_secret_fuzz_payloads_are_still_kept(app, tmp_path):
+    """A path or username fuzz keeps its payloads: they are evidence, not credentials."""
+    wl = flow_file(tmp_path, "admin\nroot\n", "u.txt")
+    assert main(["http-fuzz", "--url", app["url"] + "/login", "--method", "POST",
+                 "--body-template", "username={payload}&password=x", "--wordlist", str(wl),
+                 "--max-rps", "500", "--output", str(tmp_path / "out" / "r.jsonl")]) == 0
+    payloads = {json.loads(x)["payload"] for x in (tmp_path / "out" / "r.jsonl").read_text().splitlines()}
+    assert payloads == {"admin", "root"}
+
+
+@pytest.mark.parametrize("placeholder,body,url,headers,secret", [
+    ("{payload}", "username=admin&password={payload}", "http://h/login", None, True),
+    ("{payload}", '{"user":"admin","pass":"{payload}"}', "http://h/login", None, True),
+    ("{payload}", "username={payload}&password=x", "http://h/login", None, False),
+    ("{payload}", None, "http://h/login?q={payload}", None, False),
+    ("{payload}", None, "http://h/login?token={payload}", None, True),
+    ("{payload}", None, "http://h/login", {"Authorization": "Bearer {payload}"}, True),
+    ("{payload}", None, "http://h/login", {"X-Plain": "{payload}"}, False),
+])
+def test_placeholder_is_secret(placeholder, body, url, headers, secret):
+    from cate.redact import placeholder_is_secret
+    assert placeholder_is_secret(placeholder, body, url, headers) is secret
+
+
 def test_response_text_cannot_add_script_to_the_report(app, tmp_path):
     attack = '</script><script>window.pwned=1</script>'
     app["reply"]["/"] = (200, {}, attack)
