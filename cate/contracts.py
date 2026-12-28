@@ -78,8 +78,8 @@ def validate_signals(signals: Dict[str, Any]) -> List[str]:
         if k not in signals:
             raise ContractError(f"signals missing required key '{k}'")
 
-    if signals["kind"] not in ("http-fuzz", "http-flow"):
-        raise ContractError("signals.kind must be 'http-fuzz' or 'http-flow'")
+    if signals["kind"] not in ("http-fuzz", "http-flow", "sign-in"):
+        raise ContractError("signals.kind must be 'http-fuzz', 'http-flow' or 'sign-in'")
 
     if not isinstance(signals["ok"], bool):
         raise ContractError("signals.ok must be bool")
@@ -106,10 +106,11 @@ def validate_signals(signals: Dict[str, Any]) -> List[str]:
         for k in ("steps", "failures", "failure_rate"):
             if k not in signals["counts"]:
                 raise ContractError(f"http-flow signals.counts missing '{k}'")
-    else:  # http-fuzz
+    elif kind == "http-fuzz":
         for k in ("total_payloads", "error_count", "error_rate", "status_counts"):
             if k not in signals["counts"]:
                 raise ContractError(f"http-fuzz signals.counts missing '{k}'")
+    # sign-in signals carry their own counts (targets, accounts_opened, ...) with no required shape here.
 
     warnings: List[str] = []
 

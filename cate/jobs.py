@@ -30,14 +30,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .redact import Redactor, is_secret_name
 
-COMMANDS = ("http-fuzz", "http-flow")
+COMMANDS = ("http-fuzz", "http-flow", "sign-in")
 
 # Settings a job file may not hold. They must be typed by the person running the job:
 # acknowledging production, previewing instead of running, and options that do not run a test.
 NOT_IN_JOBS = frozenset({"i_understand_prod", "dry_run", "list", "lint", "save_job", "help"})
 
 # Settings that name an input file. In a job file they are relative to the job file's folder.
-PATH_SETTINGS = frozenset({"wordlist", "flows_file"})
+PATH_SETTINGS = frozenset({"wordlist", "flows_file", "accounts", "passwords"})
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _JOB_KEYS = {"command", "name", "description"}

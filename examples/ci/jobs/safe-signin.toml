@@ -1,0 +1,17 @@
+# CATE job file. Start ../signin_site.py first, then run: cate run examples/ci/jobs/safe-signin.toml
+
+[job]
+command = "sign-in"
+description = "A login that blocks after a few wrong guesses, so the attack is stopped and this check passes"
+
+[settings]
+url = "http://127.0.0.1:8901/safe-login"
+method = "POST"
+body_template = "username={username}&password={password}"
+accounts = "../signin-accounts.csv"
+passwords = "../signin-passwords.txt"
+success_when = "status 200"
+wrong_when = "status 401"
+blocked_when = "status 429"
+max_opened = 0
+max_rps = 50

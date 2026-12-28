@@ -87,6 +87,22 @@ FIELDS: Dict[str, List[Tuple[str, str, str, str]]] = {
         ("stop_on_fail", "Result", "Stop at the first failing step", ""),
         ("continue_on_fail", "Result", "Run every step even after a failure", ""),
     ],
+    "sign-in": [
+        ("url", "Target", "Address", "The login address, for example http://127.0.0.1:8000/login."),
+        ("method", "Target", "Method", "POST unless the login expects something else."),
+        ("body_template", "Target", "Body", "What to send. Use {username} and {password}, for example username={username}&password={password}."),
+        ("accounts", "Target", "Test accounts", "A CSV with name,password,role (role is 'target' or 'real-person'), relative to the app's folder."),
+        ("passwords", "Target", "Guess list", "A text file with one password guess per line, relative to the app's folder."),
+        ("success_when", "Rules", "A sign-in worked when", "For example status 200, redirect to /home, or text Welcome."),
+        ("wrong_when", "Rules", "A wrong password looks like", "For example status 401."),
+        ("blocked_when", "Rules", "A block looks like", "For example status 429 or status 423."),
+        ("max_opened", "Result", "Accounts allowed to open", "The test fails if more than this many test accounts are opened. 0 by default."),
+        ("header", "Target", "Headers", "One per line, like X-Env: dev. Write secrets as ${NAME}."),
+        ("env", "Safety", "Environment", "Sign-in only runs against local targets; production is always refused."),
+        ("allow_host", "Safety", "Other hosts it may contact", "Local hosts a redirect may go to. Nothing else is contacted."),
+        ("max_rps", "Safety", "Requests per second", "The run never goes faster, retries and redirects included."),
+        ("timeout", "Safety", "Seconds to wait for each answer", ""),
+    ],
 }
 
 
@@ -232,6 +248,11 @@ def check_job(ws: Workspace, parser: argparse.ArgumentParser, command: str, sett
             for key, label in (("url", "an address"), ("wordlist", "a word list")):
                 if not settings.get(key):
                     problems.append(f"Add {label}.")
+    elif command == "sign-in":
+        for key, label in (("url", "an address"), ("accounts", "a test accounts file"), ("passwords", "a guess list"),
+                           ("success_when", "a success rule"), ("wrong_when", "a wrong-password rule"), ("blocked_when", "a blocked rule")):
+            if not settings.get(key):
+                problems.append(f"Add {label}.")
     else:
         if not settings.get("flow"):
             problems.append("Choose a flow.")

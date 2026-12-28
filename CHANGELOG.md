@@ -5,6 +5,7 @@ All notable changes to **CATE — Calypso Automated Testing Engine** are documen
 
 ## Unreleased
 
+- **Added:** `cate sign-in`, a sign-in attack test that proves the result. You give it test accounts whose correct passwords it knows, and fixed code returns a true verdict: **fail** if any account is opened (early block or not), **inconclusive** if the rules cannot tell a correct sign-in from a wrong one or the attack could never have worked, and **pass** only when the login blocked the guessing in time. It runs against local targets only, stops at the door once a guess works, and never writes a password to any output file. Works as a command, a `[job]`, in `cate ci` and in the app. Includes a practice site and example jobs in `examples/ci/`.
 - **Added:** `cate app`, a local page for building, checking and running jobs. It saves ordinary job files and runs them through `cate run`, so every safety check still applies. It replaces the earlier UI helper in `ui/`.
 - Fixed: when `cate app` refuses a production target it says what to do next and always offers the authorization box, and Preview now respects that box.
 - **Added:** a run history page in `cate app`: filter past runs, see what each one found and the settings it used, and compare two. Each run now also keeps what it printed in `output.txt`.

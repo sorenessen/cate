@@ -30,6 +30,13 @@ FINDINGS = {
     "flow_failures_seen": "At least one step failed.",
     "all_steps_failed": "Every step failed.",
     "slow_flow": "The steps were slow to answer.",
+    "sign_in_accounts_opened": "The attack signed in to at least one test account.",
+    "sign_in_no_block": "The login never blocked the guessing.",
+    "sign_in_blocked_in_time": "The login blocked the guessing before any account opened.",
+    "sign_in_inconclusive_setup": "CATE could not tell a correct sign-in from a wrong one, so nothing was tested.",
+    "sign_in_could_not_work": "No test account's password was in the guess list, so the attack could not have worked.",
+    "sign_in_correct_rejected": "A correct password was tried but not accepted; check the success rule.",
+    "sign_in_too_many_unknown": "Too many answers matched none of the success, wrong or blocked rules.",
 }
 
 
@@ -47,8 +54,20 @@ def outcome_of(returncode: int, folder: Path) -> str:
     """What a finished `cate run` amounted to."""
     if returncode in (0, 3):
         return "passed" if returncode == 0 else "failed the release gate"
+    # A sign-in test that could not be trusted exits 1 but still writes a report; it did not really test anything.
+    if _signals_verdict(folder) == "inconclusive":
+        return DID_NOT_RUN
     # Refused or could not start: it left no results. A flow with failing steps also ends with 1, but has them.
     return "failed" if any(f not in NOT_RESULTS for f in result_files(folder)) else DID_NOT_RUN
+
+
+def _signals_verdict(folder: Path) -> Optional[str]:
+    """The verdict a command recorded in its signals file, if any (only sign-in sets one today)."""
+    for path in sorted(folder.glob("*.signals.json")):
+        verdict = _json(path).get("verdict")
+        if isinstance(verdict, str):
+            return verdict
+    return None
 
 
 def list_runs(runs: Path) -> Dict[str, Any]:

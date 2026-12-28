@@ -55,6 +55,7 @@ pip install -e .
 python -m cate.cli --help
 python -m cate.cli http-fuzz --help
 python -m cate.cli http-flow --help
+python -m cate.cli sign-in --help
 ```
 ### 5) Update to latest version
 ```bash
@@ -81,6 +82,7 @@ This writes `logs/verify/pass.report.html`, `pass.summary.md`, `pass.exit.pass.p
 - [Features](#features)
   - [Safe by default](#safe-by-default)
   - [GET / POST fuzzing](#get--post-fuzzing)
+  - [Sign-in tests (`cate sign-in`)](#sign-in-tests-cate-sign-in)
   - [Custom headers](#custom-headers)
   - [Rate limiting and error controls](#rate-limiting-and-error-controls)
 - [Interactive Reports (HTML)](#interactive-reports-html)
@@ -128,6 +130,49 @@ Use body templates for POST:
 
 ```text
 user=admin&pass={payload}
+```
+
+---
+
+### Sign-in tests (`cate sign-in`)
+
+`http-fuzz` judges a login by its response codes. `cate sign-in` answers a sharper question, because
+you give it test accounts whose correct passwords it knows:
+
+> If someone guesses passwords against this login, do they get in before it blocks them?
+
+Fixed code decides the verdict and the exit code — **pass** (0), **fail** (3) or **inconclusive** (1):
+
+1. It first signs in with a correct test password and then a wrong one. If it cannot tell the two
+   apart, the run is **inconclusive**: the rules are wrong, so nothing was really tested.
+2. If more test accounts are opened than `--max-opened` allows, the test **fails** — even if a block
+   stopped the guessing later.
+3. If the attack could never have worked (no account's real password was in the guess list), or a
+   correct password was tried but not accepted, the run is **inconclusive**.
+4. If nobody got in and the login blocked the guessing in time, the test **passes**.
+
+```bash
+python -m cate.cli sign-in \
+  --url http://127.0.0.1:8901/login \
+  --accounts examples/ci/signin-accounts.csv \
+  --passwords examples/ci/signin-passwords.txt \
+  --success-when "status 200" --wrong-when "status 401" --blocked-when "status 429" \
+  --output runs/login
+```
+
+- **Local targets only.** Unlike `http-fuzz`, there is no production path and no override.
+- **It stops at the door.** Once a guess works, CATE stops trying that account and never uses the session.
+- **No password is ever written to an output file.** Results say "guess 9 on account analyst".
+- The accounts file is `name,password,role` (role is `target` or `real-person`). Only `target`
+  accounts are attacked. The rules accept `status N`, `redirect`, `redirect to <path>`,
+  `text <words>`, `no text <words>` and `header <name>`.
+
+Try it against the bundled practice site:
+
+```bash
+python3 examples/ci/signin_site.py &
+python -m cate.cli run examples/ci/jobs/safe-signin.toml   # passes: the login blocks in time
+python -m cate.cli run examples/ci/jobs/weak-signin.toml   # fails: a guess gets in
 ```
 
 ---
@@ -256,7 +301,7 @@ cate run jobs/login.toml --dry-run --max-rps 5
 ```
 
 - **Settings** use the command's own option names (`max_rps` or `max-rps`), so a job can do nothing
-  the command line cannot. `[job] command` is `http-fuzz` or `http-flow`. Flow variables can be a list
+  the command line cannot. `[job] command` is `http-fuzz`, `http-flow` or `sign-in`. Flow variables can be a list
   (`var = ["base=http://127.0.0.1:8000"]`) or a table (`var = { base = "http://127.0.0.1:8000" }`).
 - **Secrets are never saved.** `--save-job` replaces secret header and variable values with
   `${NAME}`, read from the environment when the job runs, and tells you which variables to set. A
